@@ -36,13 +36,17 @@ func TestQueueAndLiveReadLogs(t *testing.T) {
 	defer receiver.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	cfg := config.Config{Delivery: config.Delivery{SpoolDir: t.TempDir()}}
 	_, p, err := otelx.SetupProvider(ctx, config.Config{Protocol: "http", Endpoint: receiver.URL,
-		Delivery: config.Delivery{SpoolDir: t.TempDir(), RetryInterval: time.Millisecond}})
+		Delivery: config.Delivery{SpoolDir: cfg.Delivery.SpoolDir, RetryInterval: time.Millisecond}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = p.Shutdown(ctx) }()
-	d := New(config.Config{}, p)
+	d, err := New(cfg, p)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer func() { _ = d.Shutdown(ctx) }()
 	path := filepath.Join(t.TempDir(), "logs.fifo")
 	if err := syscall.Mkfifo(path, 0600); err != nil {
@@ -91,6 +95,15 @@ func TestQueueAndLiveReadLogs(t *testing.T) {
 			t.Fatal("FIFO records not queued")
 		case <-time.After(time.Millisecond):
 		}
+	}
+	// Docker keeps this writer open across plugin restarts, without another
+	// StartLogging RPC. The new instance must restore the active attachment.
+	if err := d.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d, err = New(cfg, p)
+	if err != nil {
+		t.Fatal(err)
 	}
 	server := httptest.NewServer(http.HandlerFunc(d.readLogs))
 	defer server.Close()
@@ -141,6 +154,18 @@ func TestQueueAndLiveReadLogs(t *testing.T) {
 	// Docker still holds its writer open until StopLogging returns.
 	if err := d.StopLogging(path); err != nil {
 		t.Fatal(err)
+	}
+	// An explicitly stopped FIFO must not be reattached on the next restart.
+	// Its writer is deliberately still open, as it is during Docker's RPC.
+	if err := d.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d, err = New(cfg, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.StartLogging(path, logger.Info{ContainerID: "replacement"}); err != nil {
+		t.Fatalf("stopped FIFO registration survived: %v", err)
 	}
 	if err := decoder.ReadMsg(&entry); err != io.EOF {
 		t.Fatalf("follow must end when logging stops: %v", err)

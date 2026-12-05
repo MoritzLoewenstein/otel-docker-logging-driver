@@ -62,6 +62,7 @@ type Driver struct {
 	cancel   context.CancelFunc
 	logger   olog.Logger
 	provider *otelx.Provider
+	inputDir string
 }
 
 type dockerInput struct {
@@ -71,13 +72,23 @@ type dockerInput struct {
 	stopping atomic.Bool
 }
 
-func New(_ config.Config, provider *otelx.Provider) *Driver {
+func New(cfg config.Config, provider *otelx.Provider) (*Driver, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	l := otel.Logger("otel-docker-logging-driver")
 	if provider != nil {
 		l = provider.Logger("otel-docker-logging-driver")
 	}
-	return &Driver{logs: make(map[string]*dockerInput), ctx: ctx, cancel: cancel, logger: l, provider: provider}
+	d := &Driver{logs: make(map[string]*dockerInput), ctx: ctx, cancel: cancel, logger: l, provider: provider}
+	if cfg.Delivery.SpoolDir != "" {
+		d.inputDir = filepath.Join(cfg.Delivery.SpoolDir, "inputs")
+		if err := d.restoreInputs(); err != nil {
+			shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			_ = d.Shutdown(shutdown)
+			return nil, fmt.Errorf("restore Docker inputs: %w", err)
+		}
+	}
+	return d, nil
 }
 
 func (in *dockerInput) Read(b []byte) (int, error) {
@@ -174,11 +185,22 @@ func (d *Driver) StartLogging(file string, info logger.Info) error {
 		_ = f.Close()
 		return fmt.Errorf("log input must be a FIFO")
 	}
+	if err := d.saveInput(file, info); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("persist Docker input: %w", err)
+	}
 	in := &dockerInput{stream: f, info: info, done: make(chan struct{})}
 	d.logs[file] = in
 	go func() {
 		d.consume(d.ctx, in, info)
 		d.mu.Lock()
+		// Keep registrations across plugin shutdowns: Docker does not call
+		// StartLogging again for containers that are already running.
+		if !d.closed && d.inputDir != "" {
+			if err := os.Remove(d.inputPath(file)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(os.Stderr, "remove Docker input registration: %v\n", err)
+			}
+		}
 		delete(d.logs, file)
 		close(in.done)
 		d.mu.Unlock()

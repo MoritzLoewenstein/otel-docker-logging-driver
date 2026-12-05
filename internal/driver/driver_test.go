@@ -55,7 +55,10 @@ func TestConsume_MappingAndLabels(t *testing.T) {
 		ContainerLabels:    map[string]string{"test.label": "demo"},
 	}
 
-	d := New(config.Config{}, nil)
+	d, err := New(config.Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go d.consume(ctx, pr, info)

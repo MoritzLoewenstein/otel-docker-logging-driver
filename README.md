@@ -204,6 +204,15 @@ permanent errors), and deletes records only after the exporter reports success.
 Restart replays queued records without requiring a new application log. A failed
 acknowledgement write also retains the records for retry. Delivery is **at-least-once**:
 an ambiguous acknowledgement or a crash after receiver acceptance can duplicate logs.
+Durable mode also saves active FIFO registrations and retained container metadata
+under `inputs/`, so an automatically restarted plugin resumes reading containers
+that are still running. Docker does not repeat their StartLogging calls. Explicitly
+stopped or removed inputs are not restored. Registrations exclude container environment
+variables and unselected labels; their small metadata files are outside the logical
+queued-payload byte limit. Memory-only mode does not persist these registrations:
+restart its application containers after a plugin process restart. Records still
+in Docker's buffers or being decoded when a process dies are not committed spool
+records and have no durability guarantee.
 A permanently rejected record/batch can hold up the queue; alert on errors/backlog.
 Capacity exhaustion drops the **newest** record, not previously accepted records.
 The example adds a 64 KiB record cap and a 16 MiB per-container quota within the

@@ -33,17 +33,23 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("failed to setup otlp exporter: %w", err)
 	}
-	drv := driver.New(cfg, provider)
+	var drv *driver.Driver
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := drv.Shutdown(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "input shutdown: %v\n", err)
+		if drv != nil {
+			if err := drv.Shutdown(ctx); err != nil {
+				fmt.Fprintf(os.Stderr, "input shutdown: %v\n", err)
+			}
 		}
 		if err := provider.Shutdown(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "log shutdown: %v\n", err)
 		}
 	}()
+	drv, err = driver.New(cfg, provider)
+	if err != nil {
+		return err
+	}
 
 	h := sdk.NewHandler(`{"Implements": ["LoggingDriver"]}`)
 	driver.RegisterHandlers(&h, drv)
