@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -24,3 +24,8 @@ jobs:
 
       - name: Go test
         run: go test ./...
+
+      - uses: extractions/setup-just@v4.0.0
+
+      - name: Docker to OTLP integration tests
+        run: just test-e2e

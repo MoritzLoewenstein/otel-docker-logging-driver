@@ -14,8 +14,9 @@ import (
 
 	"github.com/moritzloewenstein/otel-docker-logging-driver/internal/config"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	olog "go.opentelemetry.io/otel/log"
-	"go.opentelemetry.io/otel/log/global"
 	logsdk "go.opentelemetry.io/otel/sdk/log"
 )
 
@@ -39,7 +40,7 @@ func TestConsume_MappingAndLabels(t *testing.T) {
 	exp := &captureExporter{}
 	proc := logsdk.NewSimpleProcessor(exp)
 	provider := logsdk.NewLoggerProvider(logsdk.WithProcessor(proc))
-	global.SetLoggerProvider(provider)
+	otel.SetLoggerProvider(provider)
 
 	// Prepare a pipe with two docker log entries: stdout and stderr.
 	pr, pw := io.Pipe()
@@ -124,7 +125,7 @@ func TestConsume_MappingAndLabels(t *testing.T) {
 
 // helpers to read values from sdk/log.Record
 
-func reccStr(v olog.Value) string {
+func reccStr(v attribute.Value) string {
 	return v.AsString()
 }
 
@@ -132,9 +133,9 @@ func reccSev(r logsdk.Record) olog.Severity { return r.Severity() }
 
 func recAttrs(r logsdk.Record) map[string]string {
 	m := map[string]string{}
-	r.WalkAttributes(func(kv olog.KeyValue) bool {
+	r.WalkAttributes(func(kv attribute.KeyValue) bool {
 		if s := kv.Value.AsString(); s != "" {
-			m[kv.Key] = s
+			m[string(kv.Key)] = s
 		}
 		return true
 	})

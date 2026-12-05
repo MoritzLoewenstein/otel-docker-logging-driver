@@ -1,6 +1,6 @@
 services:
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:latest
+    image: otel/opentelemetry-collector-contrib:0.166.0
     user: "0:0"
     volumes:
       - ./collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
@@ -10,8 +10,8 @@ services:
       - "4318:4318"
 
   demo:
-    image: busybox
-    command: sh -c 'i=0; while true; do echo "hello $$i"; i=$$((i+1)); sleep 1; done'
+    image: busybox:1.38.0
+    command: sh -c 'i=0; while true; do echo "hello $$i"; echo "error $$i" >&2; i=$$((i+1)); sleep 1; done'
     logging:
       driver: "moritzloewenstein/otel-docker-logging-driver:dev"
       options:

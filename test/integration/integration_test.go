@@ -1,13 +1,16 @@
 package integration
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	collectorlogs "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 func TestEndToEnd_GRPC(t *testing.T) { runEndToEnd(t, "grpc") }
@@ -29,6 +32,7 @@ func runEndToEnd(t *testing.T, proto string) {
 		_ = runCmd(ctx, "", true, "docker", "plugin", "disable", "-f", "moritzloewenstein/otel-docker-logging-driver:dev")
 		mustRunCmd(ctx, t, "", true, "docker", "plugin", "set", "moritzloewenstein/otel-docker-logging-driver:dev",
 			"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://localhost:4317",
+			"OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=grpc",
 			"OTEL_EXPORTER_OTLP_LOGS_INSECURE=true",
 		)
 		mustRunCmd(ctx, t, "", true, "docker", "plugin", "enable", "moritzloewenstein/otel-docker-logging-driver:dev")
@@ -49,48 +53,46 @@ func runEndToEnd(t *testing.T, proto string) {
 	_ = os.Remove(dataFile)
 
 	// Bring up collector + demo in background
-	mustRunCmd(ctx, t, stackDir, true, "docker", "compose", "up", "-d")
+	mustRunCmd(ctx, t, stackDir, false, "docker", "compose", "up", "-d")
 	defer func() { _ = runCmd(context.Background(), stackDir, true, "docker", "compose", "down", "-v") }()
 
-	// Wait for output file to be populated and contain expected attributes
+	// Wait for both streams with metadata on the same decoded OTLP record.
 	deadline := time.Now().Add(45 * time.Second)
+	foundOut, foundErr := false, false
 	for {
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s to be populated", dataFile)
+			t.Fatalf("timed out waiting for records in %s: stdout=%v stderr=%v", dataFile, foundOut, foundErr)
 		}
-		if st, err := os.Stat(dataFile); err == nil && st.Size() > 0 {
-			break
+		data, _ := os.ReadFile(dataFile)
+		for _, line := range bytes.Split(data, []byte("\n")) {
+			var batch collectorlogs.ExportLogsServiceRequest
+			if err := protojson.Unmarshal(line, &batch); err != nil {
+				continue // The collector may still be writing the last JSON line.
+			}
+			for _, resource := range batch.ResourceLogs {
+				for _, scope := range resource.ScopeLogs {
+					for _, record := range scope.LogRecords {
+						attrs := map[string]string{}
+						for _, attr := range record.Attributes {
+							attrs[attr.Key] = attr.Value.GetStringValue()
+						}
+						if attrs["docker.label.test.label"] != "demo" || attrs["docker.container.id"] == "" || record.TimeUnixNano == 0 {
+							continue
+						}
+						body := record.Body.GetStringValue()
+						if strings.HasPrefix(body, "hello ") && attrs["docker.stream"] == "stdout" && int(record.SeverityNumber) == 9 {
+							foundOut = true
+						}
+						if strings.HasPrefix(body, "error ") && attrs["docker.stream"] == "stderr" && int(record.SeverityNumber) == 17 {
+							foundErr = true
+						}
+					}
+				}
+			}
+		}
+		if foundOut && foundErr {
+			return
 		}
 		time.Sleep(500 * time.Millisecond)
-	}
-
-	f, err := os.Open(dataFile)
-	if err != nil {
-		t.Fatalf("open data: %v", err)
-	}
-	defer func() { _ = f.Close() }()
-	foundBody := false
-	foundLabel := false
-	s := bufio.NewScanner(f)
-	for s.Scan() {
-		line := s.Text()
-		if strings.Contains(line, "\"hello ") {
-			foundBody = true
-		}
-		if strings.Contains(line, "\"docker.label.test.label\"") && strings.Contains(line, "\"demo\"") {
-			foundLabel = true
-		}
-		if foundBody && foundLabel {
-			break
-		}
-	}
-	if err := s.Err(); err != nil {
-		t.Fatalf("scan: %v", err)
-	}
-	if !foundBody {
-		t.Fatalf("expected at least one hello log record in %s", dataFile)
-	}
-	if !foundLabel {
-		t.Fatalf("expected label attribute in log record in %s", dataFile)
 	}
 }

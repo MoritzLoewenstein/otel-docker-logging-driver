@@ -18,8 +18,9 @@ import (
 	"github.com/docker/go-plugins-helpers/sdk"
 	protoio "github.com/gogo/protobuf/io"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	olog "go.opentelemetry.io/otel/log"
-	"go.opentelemetry.io/otel/log/global"
 
 	"github.com/moritzloewenstein/otel-docker-logging-driver/internal/config"
 	"github.com/moritzloewenstein/otel-docker-logging-driver/internal/otelx"
@@ -138,7 +139,7 @@ func (d *Driver) consume(ctx context.Context, r io.ReadCloser, info logger.Info)
 	defer func() { _ = dec.Close() }()
 	var entry logdriver.LogEntry
 
-	otelLogger := global.Logger("otel-docker-logging-driver")
+	otelLogger := otel.Logger("otel-docker-logging-driver")
 
 	for {
 		select {
@@ -162,17 +163,17 @@ func (d *Driver) consume(ctx context.Context, r io.ReadCloser, info logger.Info)
 			severity = olog.SeverityError
 		}
 		// Base attributes
-		attrs := []olog.KeyValue{
-			olog.String("docker.container.id", info.ContainerID),
-			olog.String("docker.container.name", info.Name()),
-			olog.String("docker.image.name", info.ContainerImageName),
-			olog.String("docker.stream", entry.Source),
+		attrs := []attribute.KeyValue{
+			attribute.String("docker.container.id", info.ContainerID),
+			attribute.String("docker.container.name", info.Name()),
+			attribute.String("docker.image.name", info.ContainerImageName),
+			attribute.String("docker.stream", entry.Source),
 		}
 
 		// Per-container options from --log-opt
 		if v, ok := info.Config["include-labels"]; ok && (v == "1" || v == "true" || v == "yes") {
 			for k, val := range info.ContainerLabels {
-				attrs = append(attrs, olog.String("docker.label."+k, val))
+				attrs = append(attrs, attribute.String("docker.label."+k, val))
 			}
 		}
 		// TODO: include-env (Docker does not pass env by default to logging drivers)

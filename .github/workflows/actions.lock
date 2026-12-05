@@ -6,6 +6,7 @@ workflows:
     '.github/workflows/ci.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v7.1.0'
+        - 'extractions/setup-just@v4.0.0'
         - 'golangci/golangci-lint-action@v9.3.0'
     '.github/workflows/publish-plugin.yml':
         - 'actions/checkout@v7.0.1'
