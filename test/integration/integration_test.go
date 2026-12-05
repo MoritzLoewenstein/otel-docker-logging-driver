@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -80,10 +81,10 @@ func runEndToEnd(t *testing.T, proto string) {
 							continue
 						}
 						body := record.Body.GetStringValue()
-						if strings.HasPrefix(body, "hello ") && attrs["docker.stream"] == "stdout" && int(record.SeverityNumber) == 9 {
+						if strings.HasPrefix(body, "hello ") && attrs["docker.stream"] == "stdout" && int(record.SeverityNumber) == 0 {
 							foundOut = true
 						}
-						if strings.HasPrefix(body, "error ") && attrs["docker.stream"] == "stderr" && int(record.SeverityNumber) == 17 {
+						if strings.HasPrefix(body, "error ") && attrs["docker.stream"] == "stderr" && int(record.SeverityNumber) == 0 {
 							foundErr = true
 						}
 					}
@@ -91,6 +92,32 @@ func runEndToEnd(t *testing.T, proto string) {
 			}
 		}
 		if foundOut && foundErr {
+			// Exercise native ReadLogs through Compose, not Docker's old cache.
+			// Compose keeps watching container events after --until even with
+			// json-file, so cancel this live viewer explicitly instead.
+			readCtx, stop := context.WithTimeout(ctx, 2500*time.Millisecond)
+			cmd := exec.CommandContext(readCtx, "docker", "compose", "logs", "--follow", "--tail=0", "--no-color", "--no-log-prefix", "demo")
+			cmd.Dir = stackDir
+			output, err := cmd.CombinedOutput()
+			expired := readCtx.Err() == context.DeadlineExceeded
+			stop()
+			if !expired || err == nil || !bytes.Contains(output, []byte("hello ")) || !bytes.Contains(output, []byte("error ")) {
+				t.Fatalf("Compose live stdout/stderr: %v\n%s", err, output)
+			}
+			idCmd := exec.CommandContext(ctx, "docker", "compose", "ps", "-q", "demo")
+			idCmd.Dir = stackDir
+			id, err := idCmd.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			readCtx, stop = context.WithTimeout(ctx, 10*time.Second)
+			cmd = exec.CommandContext(readCtx, "docker", "logs", "--follow", "--tail=0",
+				"--until="+time.Now().Add(2500*time.Millisecond).UTC().Format(time.RFC3339Nano), strings.TrimSpace(string(id)))
+			output, err = cmd.CombinedOutput()
+			stop()
+			if err != nil || !bytes.Contains(output, []byte("hello ")) || !bytes.Contains(output, []byte("error ")) {
+				t.Fatalf("Docker live --until must complete: %v\n%s", err, output)
+			}
 			return
 		}
 		time.Sleep(500 * time.Millisecond)

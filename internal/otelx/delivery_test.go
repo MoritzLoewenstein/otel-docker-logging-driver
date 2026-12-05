@@ -108,9 +108,10 @@ func TestDurableOutageCapacityAndMetrics(t *testing.T) {
 		_ = provider.Shutdown(ctx)
 	})
 	for _, body := range []string{"first", "second", "overflow"} {
-		provider.Logger("test").Emit(context.Background(), BuildRecord(time.Unix(123, 456), body, olog.SeverityInfo))
+		provider.Logger("test").Emit(context.Background(), BuildRecord(time.Unix(123, 456), body, olog.SeverityInfo, attribute.String("docker.container.id", "noisy")))
 	}
-	requireMetrics(t, addr, "otel_docker_accepted_records_total 2", "otel_docker_queued_records 2", `otel_docker_dropped_records_total{reason="queue_full"} 1`)
+	requireMetrics(t, addr, "otel_docker_accepted_records_total 2", "otel_docker_queued_records 2", `otel_docker_dropped_records_total{reason="queue_full"} 1`,
+		`otel_docker_container_dropped_records_total{container_id="noisy",reason="queue_full"} 1`)
 	deadline := time.Now().Add(2 * time.Second)
 	for failures.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -147,6 +148,8 @@ func TestDeliveryMemoryAndByteLimitDrops(t *testing.T) {
 			if durable {
 				options.SpoolDir = t.TempDir()
 				options.MaxSpoolBytes = 1
+			} else {
+				options.ContainerMaxBytes = 4096
 			}
 			_, provider, err := SetupProvider(context.Background(), config.Config{Endpoint: server.URL, Protocol: "http", Delivery: options})
 			if err != nil {
@@ -155,16 +158,197 @@ func TestDeliveryMemoryAndByteLimitDrops(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			defer func() { _ = provider.Shutdown(ctx) }()
-			provider.Logger("test").Emit(ctx, BuildRecord(time.Now(), "dropped", olog.SeverityInfo))
+			provider.Logger("test").Emit(ctx, BuildRecord(time.Now(), strings.Repeat("x", 2000), olog.SeverityInfo))
 			if err := provider.ForceFlush(ctx); err != nil {
 				t.Fatal(err)
 			}
 			if durable {
-				requireMetrics(t, addr, "otel_docker_accepted_records_total 0", `otel_docker_dropped_records_total{reason="spool_full"} 1`)
+				requireMetrics(t, addr, "otel_docker_accepted_records_total 0", `otel_docker_dropped_records_total{reason="spool_full"} 1`,
+					`otel_docker_container_dropped_records_total{container_id="unknown",reason="spool_full"} 1`)
 			} else {
-				requireMetrics(t, addr, "otel_docker_accepted_records_total 1", "otel_docker_export_errors_total 1", `otel_docker_dropped_records_total{reason="export"} 1`)
+				// Discarding a failed memory export must release the container quota.
+				provider.Logger("test").Emit(ctx, BuildRecord(time.Now(), strings.Repeat("x", 2000), olog.SeverityInfo))
+				if err := provider.ForceFlush(ctx); err != nil {
+					t.Fatal(err)
+				}
+				requireMetrics(t, addr, "otel_docker_accepted_records_total 2", "otel_docker_export_errors_total 2", `otel_docker_dropped_records_total{reason="export"} 2`,
+					`otel_docker_container_dropped_records_total{container_id="unknown",reason="export"} 2`, `otel_docker_dropped_records_total{reason="container_full"} 0`)
 			}
 			requireMetrics(t, addr, "otel_docker_queued_records 0", "otel_docker_exported_records_total 0")
+		})
+	}
+}
+
+func TestDeliveryByteLimitBoundaries(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(400) }))
+	defer server.Close()
+	start := func(t *testing.T, options config.Delivery) (*Provider, string) {
+		t.Helper()
+		options.SpoolDir, options.MetricsAddr, options.RetryInterval = t.TempDir(), metricsAddress(t), time.Hour
+		_, provider, err := SetupProvider(context.Background(), config.Config{Endpoint: server.URL, Protocol: "http", Delivery: options})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			_ = provider.Shutdown(ctx)
+		})
+		return provider, options.MetricsAddr
+	}
+	r := BuildRecord(time.Unix(123, 456), "identical encoded record", olog.SeverityInfo)
+	r.SetObservedTimestamp(time.Unix(789, 123))
+	provider, addr := start(t, config.Delivery{})
+	provider.Logger("byte-boundary").Emit(context.Background(), r)
+	// Calibrate through the public byte metric rather than depending on a fixed
+	// serialization size. Identical retained records must have identical cost.
+	var encoded float64
+	for line := range strings.SplitSeq(scrape(t, addr), "\n") {
+		if n, err := fmt.Sscanf(line, "otel_docker_spool_bytes %f", &encoded); err == nil && n == 1 {
+			break
+		}
+	}
+	size := int64(encoded)
+	if size <= int64(len(r.Body().AsString())) {
+		t.Fatalf("encoded size %d does not include metadata", size)
+	}
+	for _, tc := range []struct {
+		name     string
+		options  config.Delivery
+		emits    int
+		accepted int
+		reason   string
+	}{
+		{"record-exact", config.Delivery{MaxRecordBytes: size}, 1, 1, "oversized"},
+		{"record-over", config.Delivery{MaxRecordBytes: size - 1}, 1, 0, "oversized"},
+		{"container-exact", config.Delivery{ContainerMaxBytes: 2 * size}, 3, 2, "container_full"},
+		{"container-over", config.Delivery{ContainerMaxBytes: 2*size - 1}, 2, 1, "container_full"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider, addr := start(t, tc.options)
+			for range tc.emits {
+				provider.Logger("byte-boundary").Emit(context.Background(), r)
+			}
+			requireMetrics(t, addr, fmt.Sprint("otel_docker_accepted_records_total ", tc.accepted),
+				fmt.Sprint("otel_docker_spool_bytes ", int64(tc.accepted)*size),
+				fmt.Sprintf("otel_docker_dropped_records_total{reason=%q} %d", tc.reason, tc.emits-tc.accepted))
+		})
+	}
+}
+
+func TestDeliveryContainerIsolationAndRecordLimits(t *testing.T) {
+	for _, durable := range []bool{false, true} {
+		t.Run(fmt.Sprint("durable=", durable), func(t *testing.T) {
+			gate := make(chan struct{})
+			started := make(chan struct{}, 1)
+			var mu sync.Mutex
+			bodies := map[string]int{}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, _ := io.ReadAll(r.Body)
+				var req collectorlogs.ExportLogsServiceRequest
+				if err := proto.Unmarshal(data, &req); err != nil {
+					t.Error(err)
+					w.WriteHeader(400)
+					return
+				}
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				select {
+				case <-r.Context().Done():
+					return
+				case <-gate:
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				for _, rl := range req.ResourceLogs {
+					for _, sl := range rl.ScopeLogs {
+						for _, rec := range sl.LogRecords {
+							bodies[rec.Body.GetStringValue()]++
+						}
+					}
+				}
+				w.Header().Set("Content-Type", "application/x-protobuf")
+			}))
+			defer server.Close()
+			defer func() {
+				select {
+				case <-gate:
+				default:
+					close(gate)
+				}
+			}()
+			options := config.Delivery{MetricsAddr: metricsAddress(t), MaxRecordBytes: 8192, ContainerMaxBytes: 4096}
+			if durable {
+				options.SpoolDir = t.TempDir()
+			}
+			_, provider, err := SetupProvider(context.Background(), config.Config{Endpoint: server.URL, Protocol: "http", Delivery: options})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				_ = provider.Shutdown(ctx)
+			})
+			emit := func(id, body string, attrs ...attribute.KeyValue) {
+				attrs = append(attrs, attribute.String("docker.container.id", id))
+				provider.Logger("quota-test").Emit(context.Background(), BuildRecord(time.Unix(123, 456), body, olog.SeverityInfo, attrs...))
+			}
+			a, b, c := "a"+strings.Repeat("x", 2000), "b"+strings.Repeat("x", 2000), "c"+strings.Repeat("x", 2000)
+			emit("A", a)
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("first record never reached in-flight export")
+			}
+			emit("A", "rejected"+strings.Repeat("x", 2000))
+			emit("B", b) // Another container must still have capacity.
+			emit("A", strings.Repeat("x", 9000))
+			emit("B", "small body, oversized metadata", attribute.String("large.label", strings.Repeat("x", 9000)))
+			requireMetrics(t, options.MetricsAddr, "otel_docker_accepted_records_total 2", "otel_docker_queued_records 2",
+				`otel_docker_dropped_records_total{reason="container_full"} 1`, `otel_docker_dropped_records_total{reason="oversized"} 2`,
+				`otel_docker_container_dropped_records_total{container_id="A",reason="container_full"} 1`,
+				`otel_docker_container_dropped_records_total{container_id="A",reason="oversized"} 1`,
+				`otel_docker_container_dropped_records_total{container_id="B",reason="oversized"} 1`)
+			wantAccepted, wantExported := 3, 3
+			if durable {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+				if err := provider.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("shutdown while blocked: %v", err)
+				}
+				cancel()
+				options.MetricsAddr = metricsAddress(t)
+				_, provider, err = SetupProvider(context.Background(), config.Config{Endpoint: server.URL, Protocol: "http", Delivery: options})
+				if err != nil {
+					t.Fatal(err)
+				}
+				emit("A", "still rejected"+strings.Repeat("x", 2000))
+				emit("C", c)
+				requireMetrics(t, options.MetricsAddr, "otel_docker_recovered_records_total 2", "otel_docker_accepted_records_total 1", "otel_docker_queued_records 3",
+					`otel_docker_container_dropped_records_total{container_id="A",reason="container_full"} 1`)
+				wantAccepted, wantExported = 2, 4
+			} else {
+				requireMetrics(t, options.MetricsAddr, "otel_docker_spool_bytes 0")
+			}
+			close(gate)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := provider.ForceFlush(ctx); err != nil {
+				t.Fatal(err)
+			}
+			emit("A", a) // Successful acknowledgement must release this container's quota.
+			if err := provider.ForceFlush(ctx); err != nil {
+				t.Fatal(err)
+			}
+			requireMetrics(t, options.MetricsAddr, fmt.Sprint("otel_docker_accepted_records_total ", wantAccepted),
+				fmt.Sprint("otel_docker_exported_records_total ", wantExported), "otel_docker_queued_records 0", "otel_docker_spool_bytes 0")
+			mu.Lock()
+			defer mu.Unlock()
+			if bodies[a] != 2 || bodies[b] != 1 || (!durable && len(bodies) != 2) || (durable && (len(bodies) != 3 || bodies[c] != 1)) {
+				t.Fatalf("incorrect delivered bodies: %d distinct, A=%d B=%d C=%d", len(bodies), bodies[a], bodies[b], bodies[c])
+			}
 		})
 	}
 }
@@ -252,7 +436,9 @@ func TestDurableCrashReplay(t *testing.T) {
 	defer server.Close()
 	for restart := range 2 {
 		addr := metricsAddress(t)
-		_, provider, err := SetupProvider(context.Background(), config.Config{Endpoint: server.URL, Protocol: "http", Delivery: config.Delivery{SpoolDir: dir, MetricsAddr: addr}})
+		// Newly enabled record/container caps must not prevent replay of accepted records.
+		_, provider, err := SetupProvider(context.Background(), config.Config{Endpoint: server.URL, Protocol: "http",
+			Delivery: config.Delivery{SpoolDir: dir, MetricsAddr: addr, MaxRecordBytes: 1, ContainerMaxBytes: 1}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -378,4 +564,72 @@ func TestDurableConcurrentDelivery(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestReaderHandoffAndSlowConsumerIsolation(t *testing.T) {
+	var healthy atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !healthy.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-protobuf")
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	addr := metricsAddress(t)
+	_, p, err := SetupProvider(ctx, config.Config{Protocol: "http", Endpoint: server.URL,
+		Delivery: config.Delivery{SpoolDir: t.TempDir(), MetricsAddr: addr, RetryInterval: time.Millisecond}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Shutdown(ctx) }()
+	emit := func(n int) {
+		p.Logger("reader").Emit(ctx, BuildRecord(time.Now(), fmt.Sprint(n), olog.SeverityUndefined, attribute.String("docker.container.id", "reader")))
+	}
+	emit(0)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 1; i < 100; i++ {
+			emit(i)
+		}
+	}()
+	reader, err := p.Subscribe("reader", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	want := 0
+	for _, record := range reader.Snapshot {
+		if record.Body().AsString() != fmt.Sprint(want) {
+			t.Fatal("snapshot out of order")
+		}
+		want++
+	}
+	for ; want < 100; want++ {
+		record, err := reader.Next(ctx)
+		if err != nil || record.Body().AsString() != fmt.Sprint(want) {
+			t.Fatalf("handoff gap/duplicate at %d: %v %v", want, record.Body(), err)
+		}
+	}
+	<-done
+	reader.Close()
+	slow, err := p.Subscribe("reader", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Close()
+	for i := 100; i < 229; i++ {
+		emit(i)
+	}
+	if _, err := slow.Next(ctx); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("slow-reader overflow must be explicit: %v", err)
+	}
+	healthy.Store(true)
+	if err := p.ForceFlush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	requireMetrics(t, addr, "otel_docker_accepted_records_total 229", "otel_docker_exported_records_total 229", "otel_docker_queued_records 0")
 }

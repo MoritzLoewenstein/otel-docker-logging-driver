@@ -17,40 +17,53 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	cfg, err := config.FromEnv()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid configuration: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
 	_, provider, err := otelx.SetupProvider(context.Background(), cfg)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to setup otlp exporter: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to setup otlp exporter: %w", err)
 	}
+	drv := driver.New(cfg, provider)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		if err := drv.Shutdown(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "input shutdown: %v\n", err)
+		}
 		if err := provider.Shutdown(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "log shutdown: %v\n", err)
 		}
 	}()
 
-	drv := driver.New(cfg, provider)
-
 	h := sdk.NewHandler(`{"Implements": ["LoggingDriver"]}`)
 	driver.RegisterHandlers(&h, drv)
 
-	// Graceful shutdown of the HTTP server on unix socket is handled by Docker.
+	serverErr := make(chan error, 1)
 	go func() {
-		if err := h.ServeUnix("otel-logs", 0); err != nil && err != http.ErrServerClosed {
-			fmt.Fprintf(os.Stderr, "serve error: %v\n", err)
-			os.Exit(1)
-		}
+		serverErr <- h.ServeUnix("otel-logs", 0)
 	}()
 
 	// Wait for SIGINT/SIGTERM to exit cleanly
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
+	defer signal.Stop(sigCh)
+	select {
+	case <-sigCh:
+		return nil
+	case err := <-serverErr:
+		if err != nil && err != http.ErrServerClosed {
+			return fmt.Errorf("serve error: %w", err)
+		}
+		return nil
+	}
 }

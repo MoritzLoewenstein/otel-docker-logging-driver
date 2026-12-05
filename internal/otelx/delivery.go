@@ -15,6 +15,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	bolt "go.etcd.io/bbolt"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	logsdk "go.opentelemetry.io/otel/sdk/log"
 
 	"github.com/moritzloewenstein/otel-docker-logging-driver/internal/config"
@@ -23,9 +25,10 @@ import (
 var recordsBucket = []byte("records-v1")
 
 type queuedRecord struct {
-	id     uint64
-	record logsdk.Record
-	bytes  int64
+	id          uint64
+	record      logsdk.Record
+	bytes       int64
+	containerID string
 }
 
 // deliveryProcessor owns both the queue and exporter. With a spool enabled,
@@ -38,6 +41,8 @@ type deliveryProcessor struct {
 	db              *bolt.DB
 	queue           []queuedRecord
 	bytes           int64
+	containerBytes  map[string]int64
+	readers         map[*RecordReader]struct{}
 	next, completed uint64
 	closed          bool
 	progress        chan struct{}
@@ -48,7 +53,7 @@ type deliveryProcessor struct {
 	server          *http.Server
 
 	accepted, recovered, exported, exportErrors, storageErrors prometheus.Counter
-	dropped                                                    *prometheus.CounterVec
+	dropped, containerDropped                                  *prometheus.CounterVec
 	queued, queuedBytes                                        prometheus.Gauge
 }
 
@@ -65,12 +70,12 @@ func newDeliveryProcessor(exp Exporter, options config.Delivery) (*deliveryProce
 	if options.RetryInterval == 0 {
 		options.RetryInterval = time.Second
 	}
-	if options.QueueSize < 0 || options.MaxSpoolBytes < 0 || options.RetryInterval < 0 {
+	if options.QueueSize < 0 || options.MaxSpoolBytes < 0 || options.MaxRecordBytes < 0 || options.ContainerMaxBytes < 0 || options.RetryInterval < 0 {
 		return nil, fmt.Errorf("delivery limits and retry interval must be positive")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &deliveryProcessor{exporter: exp, options: options, progress: make(chan struct{}),
-		wake: make(chan struct{}, 1), ctx: ctx, cancel: cancel, done: make(chan struct{})}
+		wake: make(chan struct{}, 1), ctx: ctx, cancel: cancel, done: make(chan struct{}), containerBytes: make(map[string]int64), readers: make(map[*RecordReader]struct{})}
 	registry := prometheus.NewRegistry()
 	counter := func(name, help string) prometheus.Counter {
 		c := prometheus.NewCounter(prometheus.CounterOpts{Namespace: "otel_docker", Name: name, Help: help})
@@ -83,10 +88,11 @@ func newDeliveryProcessor(exp Exporter, options config.Delivery) (*deliveryProce
 	p.exportErrors = counter("export_errors_total", "Failed export calls, after exporter-internal retries.")
 	p.storageErrors = counter("storage_errors_total", "Failed spool writes or acknowledgements.")
 	p.dropped = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "otel_docker", Name: "dropped_records_total", Help: "Locally discarded records by reason."}, []string{"reason"})
+	p.containerDropped = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "otel_docker", Name: "container_dropped_records_total", Help: "Locally discarded records by Docker container ID and reason."}, []string{"container_id", "reason"})
 	p.queued = prometheus.NewGauge(prometheus.GaugeOpts{Namespace: "otel_docker", Name: "queued_records", Help: "Queued records including in-flight exports."})
 	p.queuedBytes = prometheus.NewGauge(prometheus.GaugeOpts{Namespace: "otel_docker", Name: "spool_bytes", Help: "Logical encoded bytes queued on disk, not database file size."})
-	registry.MustRegister(p.dropped, p.queued, p.queuedBytes)
-	for _, reason := range []string{"queue_full", "spool_full", "storage", "export", "shutdown"} {
+	registry.MustRegister(p.dropped, p.containerDropped, p.queued, p.queuedBytes)
+	for _, reason := range []string{"queue_full", "spool_full", "oversized", "container_full", "storage", "export", "shutdown"} {
 		p.dropped.WithLabelValues(reason)
 	}
 	cleanup := func(err error) (*deliveryProcessor, error) {
@@ -124,8 +130,12 @@ func newDeliveryProcessor(exp Exporter, options config.Delivery) (*deliveryProce
 				if err != nil {
 					return fmt.Errorf("decode spool: %w", err)
 				}
-				p.queue = append(p.queue, queuedRecord{binary.BigEndian.Uint64(k), r, int64(len(v))})
+				containerID := recordContainerID(&r)
+				p.queue = append(p.queue, queuedRecord{binary.BigEndian.Uint64(k), r, int64(len(v)), containerID})
 				p.bytes += int64(len(v))
+				if options.ContainerMaxBytes > 0 {
+					p.containerBytes[containerID] += int64(len(v))
+				}
 				return nil
 			})
 		})
@@ -152,49 +162,85 @@ func newDeliveryProcessor(exp Exporter, options config.Delivery) (*deliveryProce
 
 func (*deliveryProcessor) Enabled(context.Context, logsdk.EnabledParameters) bool { return true }
 
+func recordContainerID(r *logsdk.Record) string {
+	id := "unknown"
+	r.WalkAttributes(func(a attribute.KeyValue) bool {
+		if a.Key == "docker.container.id" && a.Value.Type() == attribute.STRING && a.Value.AsString() != "" {
+			id = a.Value.AsString()
+			return false
+		}
+		return true
+	})
+	return id
+}
+
+func (p *deliveryProcessor) recordDrop(reason, containerID string) {
+	p.dropped.WithLabelValues(reason).Inc()
+	p.containerDropped.WithLabelValues(containerID, reason).Inc()
+}
+
 func (p *deliveryProcessor) OnEmit(_ context.Context, r *logsdk.Record) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
 		return nil
 	}
+	containerID := recordContainerID(r)
+	var size int64
+	defer func() { p.publish(r, containerID, size) }()
 	if len(p.queue) >= p.options.QueueSize {
-		p.dropped.WithLabelValues("queue_full").Inc()
+		p.recordDrop("queue_full", containerID)
 		return nil
 	}
 	id := p.next + 1
-	var size int64
-	if p.db != nil {
+	if p.db != nil || p.options.MaxRecordBytes > 0 || p.options.ContainerMaxBytes > 0 {
 		data, err := encodeRecord(r)
 		if err == nil {
 			size = int64(len(data))
-			if size > p.options.MaxSpoolBytes-p.bytes {
-				p.dropped.WithLabelValues("spool_full").Inc()
+			if p.options.MaxRecordBytes > 0 && size > p.options.MaxRecordBytes {
+				p.recordDrop("oversized", containerID)
 				return nil
 			}
-			err = p.db.Update(func(tx *bolt.Tx) error {
-				b := tx.Bucket(recordsBucket)
-				if err := b.SetSequence(id); err != nil {
-					return err
+			if p.options.ContainerMaxBytes > 0 && size > p.options.ContainerMaxBytes-p.containerBytes[containerID] {
+				p.recordDrop("container_full", containerID)
+				return nil
+			}
+			if p.db != nil {
+				if size > p.options.MaxSpoolBytes-p.bytes {
+					p.recordDrop("spool_full", containerID)
+					return nil
 				}
-				return b.Put(binary.BigEndian.AppendUint64(nil, id), data)
-			})
+				err = p.db.Update(func(tx *bolt.Tx) error {
+					b := tx.Bucket(recordsBucket)
+					if err := b.SetSequence(id); err != nil {
+						return err
+					}
+					return b.Put(binary.BigEndian.AppendUint64(nil, id), data)
+				})
+			}
 		}
 		if err != nil {
 			p.storageErrors.Inc()
-			p.dropped.WithLabelValues("storage").Inc()
+			p.recordDrop("storage", containerID)
 			return fmt.Errorf("persist log: %w", err)
 		}
 	}
 	p.next = id
-	p.queue = append(p.queue, queuedRecord{id, r.Clone(), size})
+	p.queue = append(p.queue, queuedRecord{id, r.Clone(), size, containerID})
 	p.bytes += size
+	if p.options.ContainerMaxBytes > 0 {
+		p.containerBytes[containerID] += size
+	}
 	p.accepted.Inc()
 	p.queued.Inc()
-	p.queuedBytes.Set(float64(p.bytes))
-	select {
-	case p.wake <- struct{}{}:
-	default:
+	if p.db != nil {
+		p.queuedBytes.Set(float64(p.bytes))
+	}
+	if len(p.queue) == 1 || len(p.queue) == 512 {
+		select {
+		case p.wake <- struct{}{}:
+		default:
+		}
 	}
 	return nil
 }
@@ -207,9 +253,11 @@ func (p *deliveryProcessor) run() {
 		}
 		p.mu.Lock()
 		count := min(len(p.queue), 512)
-		batch := make([]logsdk.Record, count)
-		for i := range count {
-			batch[i] = p.queue[i].record.Clone()
+		if count > 0 {
+			select {
+			case <-p.wake:
+			default:
+			}
 		}
 		p.mu.Unlock()
 		if count == 0 {
@@ -220,11 +268,35 @@ func (p *deliveryProcessor) run() {
 				continue
 			}
 		}
+		if count < 512 {
+			// Coalesce small arrivals instead of issuing an export and a durable
+			// acknowledgement transaction per record. Admission still fsyncs
+			// every record; this adds at most 5 ms before starting an export.
+			timer := time.NewTimer(5 * time.Millisecond)
+			select {
+			case <-p.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			case <-p.wake: // A full batch is ready before the window expires.
+				timer.Stop()
+			}
+		}
+		p.mu.Lock()
+		count = min(len(p.queue), 512)
+		batch := make([]logsdk.Record, count)
+		for i := range count {
+			batch[i] = p.queue[i].record.Clone()
+		}
+		p.mu.Unlock()
 		ctx, cancel := context.WithTimeout(p.ctx, 30*time.Second)
 		err := p.exporter.Export(ctx, batch)
 		cancel()
 		if err != nil {
 			p.exportErrors.Inc()
+			if p.ctx.Err() == nil {
+				otel.Handle(fmt.Errorf("export %d Docker log records: %w", count, err))
+			}
 		}
 		if p.ctx.Err() != nil {
 			return
@@ -243,22 +315,32 @@ func (p *deliveryProcessor) run() {
 				})
 				if err != nil {
 					p.storageErrors.Inc()
+					otel.Handle(fmt.Errorf("acknowledge Docker log records: %w", err))
 				}
 			}
 			if err == nil || p.db == nil {
-				if err != nil {
-					p.dropped.WithLabelValues("export").Add(float64(count))
-				} else {
+				if err == nil {
 					p.exported.Add(float64(count))
 				}
 				for _, item := range p.queue[:count] {
+					if err != nil {
+						p.recordDrop("export", item.containerID)
+					}
 					p.bytes -= item.bytes
+					if p.options.ContainerMaxBytes > 0 {
+						p.containerBytes[item.containerID] -= item.bytes
+						if p.containerBytes[item.containerID] == 0 {
+							delete(p.containerBytes, item.containerID)
+						}
+					}
 				}
 				p.completed = p.queue[count-1].id
 				clear(p.queue[:count])
 				p.queue = p.queue[count:]
 				p.queued.Set(float64(len(p.queue)))
-				p.queuedBytes.Set(float64(p.bytes))
+				if p.db != nil {
+					p.queuedBytes.Set(float64(p.bytes))
+				}
 				close(p.progress)
 				p.progress = make(chan struct{})
 			}
@@ -286,7 +368,7 @@ func (p *deliveryProcessor) ForceFlush(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-p.done:
-			return nil
+			return fmt.Errorf("log delivery stopped before flush completed")
 		case <-progress:
 		}
 		p.mu.Lock()
@@ -302,6 +384,9 @@ func (p *deliveryProcessor) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	p.closed = true
+	for reader := range p.readers {
+		reader.close(nil)
+	}
 	p.mu.Unlock()
 	err := p.ForceFlush(ctx)
 	p.cancel()
@@ -310,9 +395,13 @@ func (p *deliveryProcessor) Shutdown(ctx context.Context) error {
 		err = errors.Join(err, p.db.Close())
 	} else {
 		p.mu.Lock()
-		p.dropped.WithLabelValues("shutdown").Add(float64(len(p.queue)))
+		for _, item := range p.queue {
+			p.recordDrop("shutdown", item.containerID)
+		}
 		clear(p.queue)
 		p.queue = nil
+		clear(p.containerBytes)
+		p.bytes = 0
 		p.queued.Set(0)
 		p.mu.Unlock()
 	}

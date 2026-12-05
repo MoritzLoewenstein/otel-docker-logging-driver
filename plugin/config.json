@@ -7,6 +7,17 @@
   },
   "entrypoint": ["/usr/bin/otel-docker-logging-driver"],
   "network": {"type": "host"},
+  "mounts": [
+    {
+      "name": "otel-certs",
+      "description": "Read-only TLS certificates; set source to a dedicated directory for private CA/client credentials",
+      "source": "/etc/ssl/certs",
+      "destination": "/run/otel-certs",
+      "type": "bind",
+      "options": ["rbind", "ro"],
+      "settable": ["source"]
+    }
+  ],
   "env": [
     {
       "name": "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
@@ -20,7 +31,7 @@
     },
     {
       "name": "OTEL_EXPORTER_OTLP_LOGS_INSECURE",
-      "value": "true",
+      "value": "",
       "settable": ["value"]
     },
     {
@@ -55,6 +66,16 @@
     },
     {
       "name": "OTEL_DOCKER_SPOOL_MAX_BYTES",
+      "value": "",
+      "settable": ["value"]
+    },
+    {
+      "name": "OTEL_DOCKER_MAX_RECORD_BYTES",
+      "value": "",
+      "settable": ["value"]
+    },
+    {
+      "name": "OTEL_DOCKER_CONTAINER_MAX_BYTES",
       "value": "",
       "settable": ["value"]
     },

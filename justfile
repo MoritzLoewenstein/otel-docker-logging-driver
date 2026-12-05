@@ -37,11 +37,11 @@ test-unit:
 
 test-e2e:
     #!/bin/bash
-    DOCKER_INTEGRATION=1 go test -tags=integration ./test/integration -v
+    DOCKER_INTEGRATION=1 go test -count=1 -tags=integration ./test/integration -v
 
 test:
     #!/bin/bash
-    DOCKER_INTEGRATION=1 go test -tags=integration ./... -v
+    DOCKER_INTEGRATION=1 go test -count=1 -tags=integration ./... -v
 
 lint:
     #!/bin/bash

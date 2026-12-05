@@ -2,7 +2,7 @@ A Docker Logging Driver plugin that forwards container logs to an OpenTelemetry 
 
 ## When to use it
 
-This is a Linux/amd64, best-effort forwarder for container stdout/stderr. It is useful
+This is a Linux/amd64 and Linux/arm64 forwarder for container stdout/stderr. It is useful
 when applications cannot emit OTLP themselves and a local OpenTelemetry Collector is
 available. Use the Collector for routing, filtering, authentication to remote backends,
 and persistent export queues.
@@ -17,15 +17,18 @@ reading Docker's rotated local logs with persisted offsets and a persistent expo
 Other limits to account for:
 
 - Docker splits long lines into partial messages; the driver exports each part separately.
-- Bodies remain strings (JSON is not parsed), and every stderr message is classified as
-  error severity regardless of the application's own level.
+- Bodies are preserved (JSON is not parsed); invalid UTF-8 is transported as OTLP bytes.
+  Severity is left unset. `docker.stream` identifies stdout/stderr without guessing an
+  application level. Partial-message ID, ordinal, and last-fragment metadata are
+  retained as `docker.partial.*`; parsing, reassembly, and service identity belong in
+  the Collector, not this transport.
 - Container metadata uses `docker.*` log attributes, not standard container resource
   attributes. Labels are opt-in and may contain sensitive or high-cardinality values.
-- The packaged scratch root filesystem has no system CA bundle or certificate mounts.
-  Do not assume the certificate path settings below are usable without changing the
-  plugin packaging. The examples use plaintext loopback delivery to a local Collector.
-- The plugin itself cannot serve `ReadLogs`. On Docker versions with dual logging,
-  `docker logs` uses Docker's local cache unless that cache is disabled.
+- The examples use plaintext loopback delivery. Use TLS for non-local traffic;
+  the package contains system trust roots and a read-only certificate mount.
+- `docker logs` / `docker compose logs` expose the current unsent queue and live logs,
+  **not history**. Advertising read support disables Docker's dual-logging cache.
+  Use your backend for records already acknowledged by the Collector.
 
 ## Development checks
 
@@ -33,7 +36,16 @@ Other limits to account for:
 test server. Docker integration tests are opt-in: `just test-e2e` builds and enables the
 managed plugin and checks gRPC and HTTP delivery to a real Collector. They require a
 Docker daemon with managed-plugin support, Docker Compose, and `just`; they modify the
-local `:dev` plugin and bind ports 4317 and 4318. CI runs both suites.
+local `:dev` plugin and bind ports 4317 and 4318. CI runs both suites on native
+Ubuntu 26.04 amd64 and arm64 runners. `go test ./internal/otelx -run '^$' -bench
+BenchmarkDelivery -benchmem -count=5` measures encoding/queue/HTTP acknowledgement,
+including per-record fsync in durable cases, and fails rather than counting drops
+as throughput. It is not a Docker throughput or power-loss guarantee.
+
+Published tags are `latest-amd64`, `latest-arm64`, and `<full-commit-sha>-<arch>`.
+The existing `latest` tag remains amd64-only. Select `:latest-arm64` explicitly on ARM.
+Builds/publishes use native runners so architecture metadata matches the executable.
+Only successful main-push CI publishes automatically; no manual release is needed.
 
 ## Install and configure gRPC logs endpoint
 
@@ -95,31 +107,81 @@ Plugin-level options (set via `docker plugin set`), defined in [plugin/config.js
 
 - `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` – OTLP logs endpoint (e.g., `http://localhost:4317` or `http://localhost:4318`).
 - `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` – `grpc` or `http/protobuf`. Default is `grpc` for backward compatibility.
-- `OTEL_EXPORTER_OTLP_LOGS_INSECURE` – set `true` to disable TLS when using `http`.
+- `OTEL_EXPORTER_OTLP_LOGS_INSECURE` – for a bare `host:port`, `true` selects plaintext;
+  otherwise TLS is used. Explicit `http://` selects plaintext, `https://` selects TLS.
+  HTTPS with insecure=true is rejected rather than silently downgraded.
 - `OTEL_EXPORTER_OTLP_LOGS_HEADERS` – comma-separated headers, `k=v,k2=v2`.
-- `OTEL_EXPORTER_OTLP_LOGS_COMPRESSION` – compression setting for gRPC (e.g., `gzip`).
-- TLS (file-based certificates, gRPC only):
+- `OTEL_EXPORTER_OTLP_LOGS_COMPRESSION` – `gzip` or `none`, on either transport.
+- TLS (both transports; logs-specific settings override generic OTLP variables):
 
-  - `OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE` – path to CA certificate PEM file enabling TLS. If unset, the generic `OTEL_EXPORTER_OTLP_CERTIFICATE` is used as a fallback. TLS creds are applied only when a CA certificate is provided (see the implementation in [internal/otelx/otel.go](internal/otelx/otel.go#L95-L114)).
+  - `OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE` – optional CA PEM path, replacing system roots for this connection. Without it, HTTPS uses bundled system roots.
   - `OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE` – optional path to client certificate PEM for mTLS.
   - `OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY` – optional path to client private key PEM for mTLS.
 
-Per-container options (set via `--log-opt` or compose `logging.options`), implemented in [internal/driver/driver.go](internal/driver/driver.go#L172-L187):
+TLS encrypts logs/authentication headers and verifies the Collector's identity, including
+its hostname. mTLS additionally presents a client certificate so the Collector can
+authenticate the driver. Both enforce TLS 1.2 or newer. Invalid/unreadable certificates,
+bad client pairs, certificates on plaintext, unknown protocols, malformed headers, and
+invalid endpoints fail startup. There is no skip-verification option.
+
+For private CA/mTLS, create a dedicated host directory containing only the required
+PEM files (restrict private-key permissions), then configure the disabled plugin:
+
+```bash
+docker plugin set moritzloewenstein/otel-docker-logging-driver \
+  otel-certs.source=/etc/otel-docker-logging-driver \
+  OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=https://collector.example:4317 \
+  OTEL_EXPORTER_OTLP_LOGS_INSECURE=false \
+  OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE=/run/otel-certs/ca.pem \
+  OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE=/run/otel-certs/client.pem \
+  OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY=/run/otel-certs/client.key
+```
+
+The manifest requests read-only access to `otel-certs.source` (default `/etc/ssl/certs`)
+at `/run/otel-certs`. This is a new permission: review it when installing/upgrading.
+Never mount unrelated secrets. Restart the plugin after rotation; credentials load
+once at startup. Public-CA TLS needs no custom certificate settings. Configure the
+Collector to require/authorize clients when using mTLS; supplying a client pair alone
+does not enforce that server-side policy.
+
+Per-container options (set via `--log-opt` or compose `logging.options`):
 
 - `include-labels` – `true|1|yes` to include container labels as `docker.label.<key>` attributes.
-- Note: endpoint/headers overrides per container are not yet supported; the driver logs a warning if provided.
+- `labels` – comma-separated allowlist, e.g. `com.docker.compose.service,team`. When
+  present, overrides include-all; only existing named labels are sent.
+- Per-container endpoint/header overrides and unknown options are rejected, not
+  silently ignored. Docker's common mode/buffer/cache options are accepted; cache
+  options cannot create history when native read support is advertised.
 
 The plugin server exposes a Unix socket named `otel-logs` when started by Docker Plugin runtime.
 
+## Docker and Compose log viewing
+
+`docker logs` and `docker compose logs` snapshot accepted, unacknowledged records for
+that container. `--follow` then streams incoming records through an atomic handoff;
+`--tail`, `--since`, and `--until` filter the view. Follow ends when logging stops.
+An empty queue legitimately produces no past output, even for a stopped container.
+The durable queue is readable again after restarting the same plugin.
+
+Live viewing includes incoming records even if a local capacity/size limit rejects
+them for shipping. Seeing a line here is **not** evidence of Collector delivery;
+consult export/drop metrics. Reads do not consume the queue or hold acknowledgements.
+At most 16 readers are active at once. Each live reader is bounded to 128 pending
+records and 1 MiB of encoded data; overflow explicitly disconnects it rather than
+blocking shipping or silently hiding a gap. Socket writes time out after five seconds.
+A reconnect sees whatever is still queued, not a replay of acknowledged records.
+
 ## Optional durability and delivery metrics
 
-All new options default to empty: the existing SDK batch processor, no disk writes,
+All delivery options default to empty: a bounded memory-only queue, no disk writes,
 and no metrics listener. These options require a build containing the durability
 feature; they are not present in the previously published maintenance release.
 
 - `OTEL_DOCKER_SPOOL_DIR` – opt into a persistent, fsynced bbolt queue at this plugin-local directory.
-- `OTEL_DOCKER_QUEUE_SIZE` – maximum queued records, including the in-flight batch; default 2048 in opt-in mode.
+- `OTEL_DOCKER_QUEUE_SIZE` – maximum queued records, including the in-flight batch; default 2048.
 - `OTEL_DOCKER_SPOOL_MAX_BYTES` – maximum logical encoded bytes queued; default 67108864 (64 MiB). Requires a spool directory.
+- `OTEL_DOCKER_MAX_RECORD_BYTES` – maximum encoded size of a newly received record, including retained metadata/labels, resource, and scope. Empty disables this limit; a positive integer enables it. Oversized records are dropped, never silently truncated.
+- `OTEL_DOCKER_CONTAINER_MAX_BYTES` – maximum logical encoded bytes queued per Docker container ID, including in-flight exports. Empty disables this limit; a positive integer enables it. A full container quota drops that container's newest records without evicting accepted records or consuming another container's quota. This is not a per-service or rate limit.
 - `OTEL_DOCKER_RETRY_INTERVAL` – delay between failed export calls; default `1s`. Exporters also perform their own retries, with a 30-second per-call timeout. Requires a spool directory.
 - `OTEL_DOCKER_METRICS_ADDR` – optional Prometheus `/metrics` HTTP listener, e.g. `127.0.0.1:9090`. No authentication or TLS; host networking means binding `:9090` exposes it on the host's interfaces. Prefer loopback and a local scraper.
 
@@ -130,6 +192,8 @@ docker plugin set moritzloewenstein/otel-docker-logging-driver \
   OTEL_DOCKER_SPOOL_DIR=/var/lib/otel-logs \
   OTEL_DOCKER_QUEUE_SIZE=8192 \
   OTEL_DOCKER_SPOOL_MAX_BYTES=67108864 \
+  OTEL_DOCKER_MAX_RECORD_BYTES=65536 \
+  OTEL_DOCKER_CONTAINER_MAX_BYTES=16777216 \
   OTEL_DOCKER_RETRY_INTERVAL=1s \
   OTEL_DOCKER_METRICS_ADDR=127.0.0.1:9090
 ```
@@ -142,22 +206,35 @@ acknowledgement write also retains the records for retry. Delivery is **at-least
 an ambiguous acknowledgement or a crash after receiver acceptance can duplicate logs.
 A permanently rejected record/batch can hold up the queue; alert on errors/backlog.
 Capacity exhaustion drops the **newest** record, not previously accepted records.
+The example adds a 64 KiB record cap and a 16 MiB per-container quota within the
+64 MiB global spool; tune these to your workloads. A size cap alone cannot prevent
+a flood of short records. Docker can also split one application line into multiple
+records: the record cap does not reassemble or limit an entire application line.
+Container byte accounting is rebuilt from the spool on restart and released only
+on acknowledgement (or a memory-only discard). Previously accepted records still
+replay if the new record/container limits are lower than the existing backlog;
+new admissions must respect the limits. Global byte/count limits still apply, so
+many containers can exhaust the shared queue even when each is within its quota.
 
 The queue survives disable/enable of the same managed plugin, but its root filesystem
 is **not a host bind mount**: removal, upgrade/replacement, or loss of Docker's data
-directory can destroy it. Drain the queue before those operations. No new mount
-permission is requested. For stronger storage lifetime guarantees, customize the
+directory can destroy it. Drain the queue before those operations. The certificate
+mount is not a spool mount. For stronger storage lifetime guarantees, customize the
 manifest with a persistent host mount and separately verify the upgrade procedure.
 The byte limit is logical payload size, not the database file's size; bbolt retains
 reusable pages and has filesystem overhead. Reserve additional disk space and monitor
 the host filesystem. Logs on disk are not encrypted. Disk/fsync latency backpressures
 the FIFO; Docker non-blocking logging can drop earlier, before the driver sees a record.
 
-Setting only queue size and/or metrics uses an observable **memory-only** queue,
+Setting only queue size, record/container limits, and/or metrics uses a **memory-only** queue,
 not durable delivery. It drops newest on overflow and discards a batch after the
-exporter's retries fail. All-empty settings retain the original SDK queue behavior.
-Invalid numeric/duration settings, an already-open/corrupt spool, reduced limits below
-the existing backlog, or a metrics bind failure stop startup rather than silently
+exporter's retries fail. Both new size limits apply in memory mode too, using the
+same encoding for byte accounting. All-empty settings use this processor in memory
+mode so native queue snapshots work; they no longer select the SDK batch processor.
+Exports coalesce arrivals for up to 5 ms (or 512 records), without weakening per-record
+durable admission/fsync. Memory-only delivery is still best-effort.
+Invalid numeric/duration settings, an already-open/corrupt spool, global byte/count limits
+below the existing backlog, or a metrics bind failure stop startup rather than silently
 falling back to memory. The spool format is versioned; future incompatible versions
 must be drained or explicitly migrated. Replay preserves retained attributes, resource,
 scope, body, timestamps, and severity; the SDK's diagnostic dropped-attribute count is
@@ -168,7 +245,17 @@ Metrics use the `otel_docker_` prefix:
 - `accepted_records_total`, `recovered_records_total`, `exported_records_total`.
 - `queued_records` (includes in-flight) and `spool_bytes` (logical bytes; zero in memory mode).
 - `export_errors_total` (failed exporter calls, not each underlying network retry) and `storage_errors_total`.
-- `dropped_records_total{reason="queue_full|spool_full|storage|export|shutdown"}`.
+- `dropped_records_total{reason="queue_full|spool_full|oversized|container_full|storage|export|shutdown"}`.
+- `container_dropped_records_total{container_id="<full Docker ID>",reason="..."}` – the same local drops attributed to their source container. Series appear on the first drop and remain until process restart; container churn increases metric cardinality. Other metrics remain aggregate-only, and names/arbitrary container labels are not added to metrics. If `docker.container.id` is absent, empty, or not a string, both the metric label and quota use the shared `unknown` bucket.
+
+For example, query `sum by (container_id, reason) (otel_docker_container_dropped_records_total)`
+for drops since this process started, then resolve IDs to names/services using Docker
+or your inventory. Use `rate`/`increase` for subsequent changes, but they cannot
+recover increments before a new series was first scraped. This identifies the
+container that **lost** the record, not necessarily
+the container that filled a shared global queue. When multiple limits are exceeded,
+each record is counted once: queue count first, then record size, container bytes,
+and global spool bytes. The original aggregate drop counter is retained.
 
 Counters reset at process restart; recovered records are counted separately from newly
 accepted records. Export success means the configured SDK exporter returned success,

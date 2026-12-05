@@ -2,10 +2,14 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 type Config struct {
@@ -18,35 +22,57 @@ type Config struct {
 	// Optional headers: k=v,k2=v2
 	Headers map[string]string
 	// Compression: "gzip" or ""
-	Compression string
-	Delivery    Delivery
+	Compression                                 string
+	CACertificate, ClientCertificate, ClientKey string
+	Delivery                                    Delivery
 }
 
-// Zero values preserve the existing SDK batch processor and disable metrics.
+// Zero values select the bounded memory queue, with no spool or metrics listener.
 type Delivery struct {
-	SpoolDir      string
-	MaxSpoolBytes int64
-	QueueSize     int
-	RetryInterval time.Duration
-	MetricsAddr   string
+	SpoolDir          string
+	MaxSpoolBytes     int64
+	MaxRecordBytes    int64
+	ContainerMaxBytes int64
+	QueueSize         int
+	RetryInterval     time.Duration
+	MetricsAddr       string
 }
 
 func FromEnv() (Config, error) {
 	c := Config{
-		Endpoint:    getenvDefault("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", getenvDefault("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4317")),
-		Protocol:    normalizeProtocol(getenvDefault("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL"))),
-		Insecure:    strings.EqualFold(os.Getenv("OTEL_EXPORTER_OTLP_LOGS_INSECURE"), "true") || strings.EqualFold(os.Getenv("OTEL_EXPORTER_OTLP_INSECURE"), "true"),
-		Headers:     parseHeaders(getenvDefault("OTEL_EXPORTER_OTLP_LOGS_HEADERS", os.Getenv("OTEL_EXPORTER_OTLP_HEADERS"))),
-		Compression: os.Getenv("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION"),
+		Endpoint:          getenvDefault("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")),
+		Protocol:          normalizeProtocol(getenvDefault("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL"))),
+		Compression:       getenvDefault("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", os.Getenv("OTEL_EXPORTER_OTLP_COMPRESSION")),
+		CACertificate:     getenvDefault("OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", os.Getenv("OTEL_EXPORTER_OTLP_CERTIFICATE")),
+		ClientCertificate: getenvDefault("OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE", os.Getenv("OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE")),
+		ClientKey:         getenvDefault("OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY", os.Getenv("OTEL_EXPORTER_OTLP_CLIENT_KEY")),
+	}
+	if value := getenvDefault("OTEL_EXPORTER_OTLP_LOGS_INSECURE", os.Getenv("OTEL_EXPORTER_OTLP_INSECURE")); value != "" {
+		var err error
+		c.Insecure, err = strconv.ParseBool(value)
+		if err != nil {
+			return Config{}, fmt.Errorf("OTLP insecure setting must be a boolean")
+		}
+	}
+	var err error
+	c.Headers, err = parseHeaders(getenvDefault("OTEL_EXPORTER_OTLP_LOGS_HEADERS", os.Getenv("OTEL_EXPORTER_OTLP_HEADERS")))
+	if err != nil {
+		return Config{}, err
 	}
 	c.Delivery.SpoolDir = os.Getenv("OTEL_DOCKER_SPOOL_DIR")
 	c.Delivery.MetricsAddr = os.Getenv("OTEL_DOCKER_METRICS_ADDR")
-	if value := os.Getenv("OTEL_DOCKER_SPOOL_MAX_BYTES"); value != "" {
-		n, err := strconv.ParseInt(value, 10, 64)
-		if err != nil || n <= 0 {
-			return Config{}, fmt.Errorf("OTEL_DOCKER_SPOOL_MAX_BYTES must be a positive integer")
+	for name, dst := range map[string]*int64{
+		"OTEL_DOCKER_SPOOL_MAX_BYTES":     &c.Delivery.MaxSpoolBytes,
+		"OTEL_DOCKER_MAX_RECORD_BYTES":    &c.Delivery.MaxRecordBytes,
+		"OTEL_DOCKER_CONTAINER_MAX_BYTES": &c.Delivery.ContainerMaxBytes,
+	} {
+		if value := os.Getenv(name); value != "" {
+			n, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || n <= 0 {
+				return Config{}, fmt.Errorf("%s must be a positive integer", name)
+			}
+			*dst = n
 		}
-		c.Delivery.MaxSpoolBytes = n
 	}
 	if value := os.Getenv("OTEL_DOCKER_QUEUE_SIZE"); value != "" {
 		n, err := strconv.Atoi(value)
@@ -62,6 +88,66 @@ func FromEnv() (Config, error) {
 		}
 		c.Delivery.RetryInterval = d
 	}
+	return c.Normalize()
+}
+
+// Normalize validates before exporters can silently substitute defaults. An
+// explicit URL scheme determines transport security; INSECURE is for host:port.
+func (c Config) Normalize() (Config, error) {
+	c.Protocol = normalizeProtocol(c.Protocol)
+	if c.Protocol == "" {
+		c.Protocol = "grpc"
+	}
+	if c.Protocol != "grpc" && c.Protocol != "http" {
+		return Config{}, fmt.Errorf("unsupported OTLP logs protocol")
+	}
+	c.Compression = strings.ToLower(c.Compression)
+	if c.Compression != "" && c.Compression != "none" && c.Compression != "gzip" {
+		return Config{}, fmt.Errorf("OTLP compression must be none or gzip")
+	}
+	if c.Endpoint == "" {
+		c.Endpoint = "http://localhost:4317"
+		if c.Protocol == "http" {
+			c.Endpoint = "http://localhost:4318"
+		}
+	}
+	if !strings.Contains(c.Endpoint, "://") {
+		if _, _, err := net.SplitHostPort(c.Endpoint); err != nil {
+			return Config{}, fmt.Errorf("OTLP endpoint must be an http(s) URL or host:port")
+		}
+		scheme := "https://"
+		if c.Insecure {
+			scheme = "http://"
+		}
+		c.Endpoint = scheme + c.Endpoint
+	}
+	u, err := url.Parse(c.Endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(u.Host, " \t\r\n") {
+		return Config{}, fmt.Errorf("invalid OTLP endpoint (use http(s), no credentials, query or fragment)")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return Config{}, fmt.Errorf("OTLP endpoint port must be between 1 and 65535")
+		}
+	}
+	if c.Protocol == "grpc" && u.Path != "" && u.Path != "/" {
+		return Config{}, fmt.Errorf("gRPC endpoint must not contain a path")
+	}
+	if u.Scheme == "https" && c.Insecure {
+		return Config{}, fmt.Errorf("HTTPS endpoint conflicts with insecure=true")
+	}
+	if (c.ClientCertificate == "") != (c.ClientKey == "") {
+		return Config{}, fmt.Errorf("OTLP client certificate and key must be configured together")
+	}
+	if u.Scheme == "http" && (c.CACertificate != "" || c.ClientCertificate != "") {
+		return Config{}, fmt.Errorf("OTLP certificates require an HTTPS endpoint")
+	}
+	for name, value := range c.Headers {
+		if !httpguts.ValidHeaderFieldName(name) || !httpguts.ValidHeaderFieldValue(value) {
+			return Config{}, fmt.Errorf("invalid OTLP headers")
+		}
+	}
 	return c, nil
 }
 
@@ -73,23 +159,28 @@ func normalizeProtocol(p string) string {
 	case "http", "http/protobuf", "http_proto", "http-protobuf":
 		return "http"
 	default:
-		return "" // auto-detect by endpoint scheme later
+		return p // Preserve invalid values so Normalize can reject them.
 	}
 }
 
-func parseHeaders(s string) map[string]string {
+func parseHeaders(s string) (map[string]string, error) {
 	m := map[string]string{}
 	if s == "" {
-		return m
+		return m, nil
 	}
 	parts := strings.Split(s, ",")
 	for _, p := range parts {
 		kv := strings.SplitN(strings.TrimSpace(p), "=", 2)
-		if len(kv) == 2 {
-			m[strings.TrimSpace(kv[0])] = strings.TrimSpace(kv[1])
+		if len(kv) != 2 {
+			return nil, fmt.Errorf("invalid OTLP headers")
 		}
+		value, err := url.PathUnescape(strings.TrimSpace(kv[1]))
+		if err != nil {
+			return nil, fmt.Errorf("invalid OTLP headers")
+		}
+		m[strings.TrimSpace(kv[0])] = value
 	}
-	return m
+	return m, nil
 }
 
 func getenvDefault(k, d string) string {

@@ -20,10 +20,18 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
        github.event.workflow_run.conclusion == 'success')
-    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            arch: amd64
+          - runner: ubuntu-26.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     env:
       PLUGIN_REPO: moritzloewenstein/otel-docker-logging-driver
-      PLUGIN_TAG: latest
+      PLUGIN_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -40,13 +48,28 @@ jobs:
       - name: build & create docker plugin
         run: |
           set -e
-          just --set PLUGIN_TAG ${{ env.PLUGIN_TAG }} plugin-build
-          just --set PLUGIN_TAG ${{ env.PLUGIN_TAG }} plugin-create
+          just plugin-build
 
-      - name: Push plugin
-        run: docker plugin push ${{ env.PLUGIN_REPO }}:${{ env.PLUGIN_TAG }}
+      - name: Publish tested commit and architecture tags
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          test "$sha" = "$(git ls-remote origin refs/heads/main | cut -f1)"
+          for tag in "$sha-$PLUGIN_ARCH" "latest-$PLUGIN_ARCH"; do
+            docker plugin create "$PLUGIN_REPO:$tag" plugin/package
+            docker plugin push "$PLUGIN_REPO:$tag"
+            # Identical plugin content cannot be registered twice locally.
+            docker plugin rm "$PLUGIN_REPO:$tag"
+          done
+          # Keep the existing unqualified tag amd64-only; managed plugins are
+          # published under explicit architecture tags, not an OCI image index.
+          if [ "$PLUGIN_ARCH" = amd64 ]; then
+            docker plugin create "$PLUGIN_REPO:latest" plugin/package
+            docker plugin push "$PLUGIN_REPO:latest"
+          fi
 
       - uses: peter-evans/dockerhub-description@v5.0.0
+        if: matrix.arch == 'amd64'
         with:
           username: moritzloewenstein
           password: ${{ secrets.DOCKERHUB_TOKEN }}
