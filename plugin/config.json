@@ -60,6 +60,11 @@
       "settable": ["value"]
     },
     {
+      "name": "OTEL_DOCKER_DELIVERY_MODE",
+      "value": "",
+      "settable": ["value"]
+    },
+    {
       "name": "OTEL_DOCKER_SPOOL_DIR",
       "value": "",
       "settable": ["value"]

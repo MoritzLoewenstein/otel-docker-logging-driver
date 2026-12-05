@@ -149,6 +149,7 @@ func TestDeliveryMemoryAndByteLimitDrops(t *testing.T) {
 				options.SpoolDir = t.TempDir()
 				options.MaxSpoolBytes = 1
 			} else {
+				options.Mode = "memory"
 				options.ContainerMaxBytes = 4096
 			}
 			_, provider, err := SetupProvider(context.Background(), config.Config{Endpoint: server.URL, Protocol: "http", Delivery: options})
@@ -282,6 +283,8 @@ func TestDeliveryContainerIsolationAndRecordLimits(t *testing.T) {
 			options := config.Delivery{MetricsAddr: metricsAddress(t), MaxRecordBytes: 8192, ContainerMaxBytes: 4096}
 			if durable {
 				options.SpoolDir = t.TempDir()
+			} else {
+				options.Mode = "memory"
 			}
 			_, provider, err := SetupProvider(context.Background(), config.Config{Endpoint: server.URL, Protocol: "http", Delivery: options})
 			if err != nil {

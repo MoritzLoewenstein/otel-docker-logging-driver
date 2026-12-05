@@ -58,21 +58,7 @@ type deliveryProcessor struct {
 }
 
 func newDeliveryProcessor(exp Exporter, options config.Delivery) (*deliveryProcessor, error) {
-	if options.SpoolDir == "" && (options.MaxSpoolBytes != 0 || options.RetryInterval != 0) {
-		return nil, fmt.Errorf("spool byte limit and retry interval require OTEL_DOCKER_SPOOL_DIR")
-	}
-	if options.QueueSize == 0 {
-		options.QueueSize = 2048
-	}
-	if options.MaxSpoolBytes == 0 {
-		options.MaxSpoolBytes = 64 << 20
-	}
-	if options.RetryInterval == 0 {
-		options.RetryInterval = time.Second
-	}
-	if options.QueueSize < 0 || options.MaxSpoolBytes < 0 || options.MaxRecordBytes < 0 || options.ContainerMaxBytes < 0 || options.RetryInterval < 0 {
-		return nil, fmt.Errorf("delivery limits and retry interval must be positive")
-	}
+	// SetupProvider passes normalized delivery settings from config.
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &deliveryProcessor{exporter: exp, options: options, progress: make(chan struct{}),
 		wake: make(chan struct{}, 1), ctx: ctx, cancel: cancel, done: make(chan struct{}), containerBytes: make(map[string]int64), readers: make(map[*RecordReader]struct{})}

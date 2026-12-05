@@ -73,6 +73,11 @@ type dockerInput struct {
 }
 
 func New(cfg config.Config, provider *otelx.Provider) (*Driver, error) {
+	var err error
+	cfg, err = cfg.Normalize()
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	l := otel.Logger("otel-docker-logging-driver")
 	if provider != nil {

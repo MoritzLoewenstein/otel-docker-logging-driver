@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -27,8 +28,9 @@ type Config struct {
 	Delivery                                    Delivery
 }
 
-// Zero values select the bounded memory queue, with no spool or metrics listener.
+// Zero values select bounded durable delivery. Memory mode must be explicit.
 type Delivery struct {
+	Mode              string
 	SpoolDir          string
 	MaxSpoolBytes     int64
 	MaxRecordBytes    int64
@@ -59,6 +61,7 @@ func FromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	c.Delivery.Mode = os.Getenv("OTEL_DOCKER_DELIVERY_MODE")
 	c.Delivery.SpoolDir = os.Getenv("OTEL_DOCKER_SPOOL_DIR")
 	c.Delivery.MetricsAddr = os.Getenv("OTEL_DOCKER_METRICS_ADDR")
 	for name, dst := range map[string]*int64{
@@ -147,6 +150,43 @@ func (c Config) Normalize() (Config, error) {
 		if !httpguts.ValidHeaderFieldName(name) || !httpguts.ValidHeaderFieldValue(value) {
 			return Config{}, fmt.Errorf("invalid OTLP headers")
 		}
+	}
+	d := &c.Delivery
+	if d.Mode == "" {
+		d.Mode = "durable"
+	}
+	switch d.Mode {
+	case "durable":
+		if d.SpoolDir == "" {
+			d.SpoolDir = "/var/lib/otel-logs"
+		}
+		if !filepath.IsAbs(d.SpoolDir) {
+			return Config{}, fmt.Errorf("OTEL_DOCKER_SPOOL_DIR must be absolute")
+		}
+		if d.MaxSpoolBytes == 0 {
+			d.MaxSpoolBytes = 64 << 20
+		}
+		if d.RetryInterval == 0 {
+			d.RetryInterval = time.Second
+		}
+	case "memory":
+		if d.SpoolDir != "" || d.MaxSpoolBytes != 0 || d.RetryInterval != 0 {
+			return Config{}, fmt.Errorf("memory delivery conflicts with spool directory, spool byte limit or retry interval; clear them explicitly")
+		}
+	default:
+		return Config{}, fmt.Errorf("OTEL_DOCKER_DELIVERY_MODE must be durable or memory")
+	}
+	if d.QueueSize == 0 {
+		d.QueueSize = 8192
+	}
+	if d.MaxRecordBytes == 0 {
+		d.MaxRecordBytes = 64 << 10
+	}
+	if d.ContainerMaxBytes == 0 {
+		d.ContainerMaxBytes = 8 << 20
+	}
+	if d.QueueSize < 0 || d.MaxSpoolBytes < 0 || d.MaxRecordBytes < 0 || d.ContainerMaxBytes < 0 || d.RetryInterval < 0 {
+		return Config{}, fmt.Errorf("delivery limits and retry interval must be positive")
 	}
 	return c, nil
 }

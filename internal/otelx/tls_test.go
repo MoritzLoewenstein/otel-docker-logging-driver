@@ -115,7 +115,8 @@ func TestTLSAndMutualTLS(t *testing.T) {
 					defer s.Stop()
 					endpoint = "https://" + listener.Addr().String()
 				}
-				cfg := config.Config{Protocol: protocol, Endpoint: endpoint, CACertificate: caFile, Compression: "gzip"}
+				cfg := config.Config{Protocol: protocol, Endpoint: endpoint, CACertificate: caFile, Compression: "gzip",
+					Delivery: config.Delivery{Mode: "memory"}}
 				if mutual {
 					cfg.ClientCertificate, cfg.ClientKey = clientCert, clientKey
 				}

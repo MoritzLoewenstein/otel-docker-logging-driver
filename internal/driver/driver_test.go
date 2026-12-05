@@ -55,7 +55,7 @@ func TestConsume_MappingAndLabels(t *testing.T) {
 		ContainerLabels:    map[string]string{"test.label": "demo"},
 	}
 
-	d, err := New(config.Config{}, nil)
+	d, err := New(config.Config{Delivery: config.Delivery{Mode: "memory"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

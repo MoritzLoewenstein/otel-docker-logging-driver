@@ -75,6 +75,7 @@ func TestSetupProviderHTTPDelivery(t *testing.T) {
 				Protocol: "http",
 				Endpoint: server.URL + path,
 				Headers:  map[string]string{"X-Test-Token": "test-value"},
+				Delivery: config.Delivery{Mode: "memory"},
 			})
 			if err != nil {
 				t.Fatal(err)

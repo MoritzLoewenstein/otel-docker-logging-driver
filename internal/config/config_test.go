@@ -60,6 +60,7 @@ func TestFromEnv(t *testing.T) {
 		"OTEL_EXPORTER_OTLP_LOGS_HEADERS",
 		"OTEL_EXPORTER_OTLP_HEADERS",
 		"OTEL_EXPORTER_OTLP_LOGS_COMPRESSION",
+		"OTEL_DOCKER_DELIVERY_MODE",
 		"OTEL_DOCKER_SPOOL_DIR",
 		"OTEL_DOCKER_METRICS_ADDR",
 		"OTEL_DOCKER_SPOOL_MAX_BYTES",
@@ -86,9 +87,27 @@ func TestFromEnv(t *testing.T) {
 	if cfg.Endpoint == "" || cfg.Endpoint == "http://" {
 		t.Fatalf("unexpected default endpoint: %q", cfg.Endpoint)
 	}
-	if cfg.Delivery != (Delivery{}) {
-		t.Fatalf("delivery must be opt-in: %+v", cfg.Delivery)
+	want := Delivery{Mode: "durable", SpoolDir: "/var/lib/otel-logs", MaxSpoolBytes: 64 << 20,
+		MaxRecordBytes: 64 << 10, ContainerMaxBytes: 8 << 20, QueueSize: 8192, RetryInterval: time.Second}
+	if cfg.Delivery != want {
+		t.Fatalf("default delivery=%+v want %+v", cfg.Delivery, want)
 	}
+	t.Setenv("OTEL_DOCKER_DELIVERY_MODE", "memory")
+	memory, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.Mode, want.SpoolDir, want.MaxSpoolBytes, want.RetryInterval = "memory", "", 0, 0
+	if memory.Delivery != want {
+		t.Fatalf("memory opt-out=%+v want %+v", memory.Delivery, want)
+	}
+	for _, c := range []Config{cfg, memory} {
+		normalized, err := c.Normalize()
+		if err != nil || normalized.Delivery != c.Delivery {
+			t.Fatalf("normalization not idempotent: %+v %v", normalized.Delivery, err)
+		}
+	}
+	t.Setenv("OTEL_DOCKER_DELIVERY_MODE", "")
 
 	// Explicit LOGS_* override
 	_ = os.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "https://collector:4318")
@@ -159,7 +178,7 @@ func TestDeliveryEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Delivery{SpoolDir: "/var/lib/otel-logs", MetricsAddr: "127.0.0.1:9090", MaxSpoolBytes: 12345,
+	want := Delivery{Mode: "durable", SpoolDir: "/var/lib/otel-logs", MetricsAddr: "127.0.0.1:9090", MaxSpoolBytes: 12345,
 		MaxRecordBytes: 4096, ContainerMaxBytes: 8192, QueueSize: 17, RetryInterval: 250 * time.Millisecond}
 	if cfg.Delivery != want {
 		t.Fatalf("delivery=%+v want %+v", cfg.Delivery, want)
@@ -178,6 +197,10 @@ func TestDeliveryEnvironment(t *testing.T) {
 
 func TestTransportValidation(t *testing.T) {
 	for _, cfg := range []Config{
+		{Delivery: Delivery{Mode: "typo"}}, {Delivery: Delivery{SpoolDir: "relative"}},
+		{Delivery: Delivery{Mode: "memory", SpoolDir: "/var/lib/otel-logs"}},
+		{Delivery: Delivery{Mode: "memory", MaxSpoolBytes: 1024}},
+		{Delivery: Delivery{Mode: "memory", RetryInterval: time.Second}},
 		{Protocol: "typo"}, {Compression: "zip"}, {Endpoint: "collector"},
 		{Endpoint: "ftp://collector:4317"}, {Endpoint: "https://user:secret@collector"},
 		{Endpoint: "https://collector:0"}, {Endpoint: "https://collector:65536"},

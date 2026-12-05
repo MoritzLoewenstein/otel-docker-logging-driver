@@ -45,6 +45,8 @@ func BenchmarkDelivery(b *testing.B) {
 				options := config.Delivery{QueueSize: 2048}
 				if durable {
 					options.SpoolDir = b.TempDir()
+				} else {
+					options.Mode = "memory"
 				}
 				_, provider, err := SetupProvider(context.Background(), config.Config{Protocol: "http", Endpoint: server.URL, Delivery: options})
 				if err != nil {

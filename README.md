@@ -7,12 +7,13 @@ when applications cannot emit OTLP themselves and a local OpenTelemetry Collecto
 available. Use the Collector for routing, filtering, authentication to remote backends,
 and persistent export queues.
 
-By default the driver batches logs in memory; it does not spool them to disk or replay
-Docker's local log cache after an export failure. Queue overflow, prolonged outages, or
-plugin restarts can lose logs. Opt-in durable delivery is described below; it still has
-bounded capacity and storage-lifetime limits. A Collector's persistent queue only protects records it has
-already received. For loss-sensitive workloads, prefer a Collector filelog pipeline
-reading Docker's rotated local logs with persisted offsets and a persistent export queue.
+By default the driver commits accepted logs to a bounded disk spool before exporting
+them, and replays unacknowledged records after a plugin restart. It does not replay
+Docker's local log cache. Capacity exhaustion and storage failures can still drop new
+records, and plugin removal/upgrade can destroy plugin-local storage. A Collector's
+persistent queue only protects records it has already received. For stronger storage
+lifetime and collection boundaries, consider a Collector filelog pipeline reading
+Docker's rotated local logs with persisted offsets and a persistent export queue.
 
 Other limits to account for:
 
@@ -171,18 +172,22 @@ records and 1 MiB of encoded data; overflow explicitly disconnects it rather tha
 blocking shipping or silently hiding a gap. Socket writes time out after five seconds.
 A reconnect sees whatever is still queued, not a replay of acknowledged records.
 
-## Optional durability and delivery metrics
+## Durable delivery and optional metrics
 
-All delivery options default to empty: a bounded memory-only queue, no disk writes,
-and no metrics listener. These options require a build containing the durability
-feature; they are not present in the previously published maintenance release.
+Empty delivery settings select bounded, fsynced disk storage at `/var/lib/otel-logs`
+inside the plugin, with no metrics listener. These defaults require a build containing
+the durability feature; the previously published maintenance release is memory-only.
+The driver fails startup if storage cannot be opened; it never silently falls back
+to memory. Disk latency can backpressure application logging in Docker's blocking
+mode. Docker's non-blocking mode avoids that blocking but may drop before this driver.
 
-- `OTEL_DOCKER_SPOOL_DIR` – opt into a persistent, fsynced bbolt queue at this plugin-local directory.
-- `OTEL_DOCKER_QUEUE_SIZE` – maximum queued records, including the in-flight batch; default 2048.
-- `OTEL_DOCKER_SPOOL_MAX_BYTES` – maximum logical encoded bytes queued; default 67108864 (64 MiB). Requires a spool directory.
-- `OTEL_DOCKER_MAX_RECORD_BYTES` – maximum encoded size of a newly received record, including retained metadata/labels, resource, and scope. Empty disables this limit; a positive integer enables it. Oversized records are dropped, never silently truncated.
-- `OTEL_DOCKER_CONTAINER_MAX_BYTES` – maximum logical encoded bytes queued per Docker container ID, including in-flight exports. Empty disables this limit; a positive integer enables it. A full container quota drops that container's newest records without evicting accepted records or consuming another container's quota. This is not a per-service or rate limit.
-- `OTEL_DOCKER_RETRY_INTERVAL` – delay between failed export calls; default `1s`. Exporters also perform their own retries, with a 30-second per-call timeout. Requires a spool directory.
+- `OTEL_DOCKER_DELIVERY_MODE` – `durable` (the default) or explicitly `memory` for best-effort delivery with no disk writes or active-input persistence.
+- `OTEL_DOCKER_SPOOL_DIR` – absolute directory for the fsynced bbolt queue and input registrations; default `/var/lib/otel-logs`. Empty does not disable durability.
+- `OTEL_DOCKER_QUEUE_SIZE` – maximum queued records, including the in-flight batch; default 8192.
+- `OTEL_DOCKER_SPOOL_MAX_BYTES` – maximum logical encoded bytes queued on disk; default 67108864 (64 MiB). Durable mode only.
+- `OTEL_DOCKER_MAX_RECORD_BYTES` – maximum encoded size of a newly received record, including retained metadata/labels, resource, and scope; default 65536 (64 KiB). Oversized records are dropped, never silently truncated.
+- `OTEL_DOCKER_CONTAINER_MAX_BYTES` – maximum logical encoded bytes queued per Docker container ID, including in-flight exports; default 8388608 (8 MiB). A full container quota drops that container's newest records without evicting accepted records or consuming another container's quota. This is not a per-service or rate limit.
+- `OTEL_DOCKER_RETRY_INTERVAL` – delay between failed export calls; default `1s`. Exporters also perform their own retries, with a 30-second per-call timeout. Durable mode only.
 - `OTEL_DOCKER_METRICS_ADDR` – optional Prometheus `/metrics` HTTP listener, e.g. `127.0.0.1:9090`. No authentication or TLS; host networking means binding `:9090` exposes it on the host's interfaces. Prefer loopback and a local scraper.
 
 For example, on a disabled plugin built from this branch:
@@ -193,7 +198,7 @@ docker plugin set moritzloewenstein/otel-docker-logging-driver \
   OTEL_DOCKER_QUEUE_SIZE=8192 \
   OTEL_DOCKER_SPOOL_MAX_BYTES=67108864 \
   OTEL_DOCKER_MAX_RECORD_BYTES=65536 \
-  OTEL_DOCKER_CONTAINER_MAX_BYTES=16777216 \
+  OTEL_DOCKER_CONTAINER_MAX_BYTES=8388608 \
   OTEL_DOCKER_RETRY_INTERVAL=1s \
   OTEL_DOCKER_METRICS_ADDR=127.0.0.1:9090
 ```
@@ -215,8 +220,9 @@ in Docker's buffers or being decoded when a process dies are not committed spool
 records and have no durability guarantee.
 A permanently rejected record/batch can hold up the queue; alert on errors/backlog.
 Capacity exhaustion drops the **newest** record, not previously accepted records.
-The example adds a 64 KiB record cap and a 16 MiB per-container quota within the
-64 MiB global spool; tune these to your workloads. A size cap alone cannot prevent
+The example spells out the default 64 KiB record cap and 8 MiB per-container quota
+within the 64 MiB global spool; tune these to your workloads. Both byte and record-count
+limits apply, whichever fills first. A size cap alone cannot prevent
 a flood of short records. Docker can also split one application line into multiple
 records: the record cap does not reassemble or limit an entire application line.
 Container byte accounting is rebuilt from the spool on restart and released only
@@ -235,11 +241,15 @@ reusable pages and has filesystem overhead. Reserve additional disk space and mo
 the host filesystem. Logs on disk are not encrypted. Disk/fsync latency backpressures
 the FIFO; Docker non-blocking logging can drop earlier, before the driver sees a record.
 
-Setting only queue size, record/container limits, and/or metrics uses a **memory-only** queue,
-not durable delivery. It drops newest on overflow and discards a batch after the
-exporter's retries fail. Both new size limits apply in memory mode too, using the
-same encoding for byte accounting. All-empty settings use this processor in memory
-mode so native queue snapshots work; they no longer select the SDK batch processor.
+To opt out explicitly, set `OTEL_DOCKER_DELIVERY_MODE=memory`. Clear any explicit
+`OTEL_DOCKER_SPOOL_DIR`, `OTEL_DOCKER_SPOOL_MAX_BYTES`, and
+`OTEL_DOCKER_RETRY_INTERVAL` settings; conflicts fail startup rather than being ignored.
+Switching modes does not delete or replay a previous disk backlog: drain durable
+delivery before switching, or switch back to replay the retained queue. Memory mode
+drops newest on overflow and discards a batch after the exporter's retries fail.
+Record-count, record-size and per-container byte limits retain the same defaults;
+the global spool-byte limit is disk-only. Memory mode supports queue/live snapshots
+but loses its queue and active input registrations on process restart.
 Exports coalesce arrivals for up to 5 ms (or 512 records), without weakening per-record
 durable admission/fsync. Memory-only delivery is still best-effort.
 Invalid numeric/duration settings, an already-open/corrupt spool, global byte/count limits
