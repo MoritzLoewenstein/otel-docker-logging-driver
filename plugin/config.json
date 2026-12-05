@@ -47,6 +47,31 @@
       "name": "OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",
       "value": "",
       "settable": ["value"]
+    },
+    {
+      "name": "OTEL_DOCKER_SPOOL_DIR",
+      "value": "",
+      "settable": ["value"]
+    },
+    {
+      "name": "OTEL_DOCKER_SPOOL_MAX_BYTES",
+      "value": "",
+      "settable": ["value"]
+    },
+    {
+      "name": "OTEL_DOCKER_QUEUE_SIZE",
+      "value": "",
+      "settable": ["value"]
+    },
+    {
+      "name": "OTEL_DOCKER_RETRY_INTERVAL",
+      "value": "",
+      "settable": ["value"]
+    },
+    {
+      "name": "OTEL_DOCKER_METRICS_ADDR",
+      "value": "",
+      "settable": ["value"]
     }
   ]
 }

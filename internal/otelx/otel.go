@@ -113,7 +113,16 @@ func SetupProvider(ctx context.Context, cfg config.Config) (Exporter, *Provider,
 		}
 	}
 
-	proc := logsdk.NewBatchProcessor(exp)
+	var proc logsdk.Processor
+	if cfg.Delivery == (config.Delivery{}) {
+		proc = logsdk.NewBatchProcessor(exp)
+	} else {
+		proc, err = newDeliveryProcessor(exp, cfg.Delivery)
+		if err != nil {
+			_ = exp.Shutdown(ctx)
+			return nil, nil, fmt.Errorf("configure log delivery: %w", err)
+		}
+	}
 	res, _ := resource.Merge(resource.Default(), resource.NewWithAttributes(
 		semconv.SchemaURL,
 		semconv.ServiceName("otel-docker-logging-driver"),

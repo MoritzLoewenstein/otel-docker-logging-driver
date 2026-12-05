@@ -17,9 +17,13 @@ import (
 )
 
 func main() {
-	cfg := config.FromEnv()
+	cfg, err := config.FromEnv()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid configuration: %v\n", err)
+		os.Exit(1)
+	}
 
-	exp, provider, err := otelx.SetupProvider(context.Background(), cfg)
+	_, provider, err := otelx.SetupProvider(context.Background(), cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to setup otlp exporter: %v\n", err)
 		os.Exit(1)
@@ -27,8 +31,9 @@ func main() {
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = provider.Shutdown(ctx)
-		_ = exp.Shutdown(ctx)
+		if err := provider.Shutdown(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "log shutdown: %v\n", err)
+		}
 	}()
 
 	drv := driver.New(cfg, provider)
