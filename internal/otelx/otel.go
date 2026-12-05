@@ -10,11 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
 	olog "go.opentelemetry.io/otel/log"
-	"go.opentelemetry.io/otel/log/global"
 	logsdk "go.opentelemetry.io/otel/sdk/log"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.24.0"
@@ -123,7 +123,7 @@ func SetupProvider(ctx context.Context, cfg config.Config) (Exporter, *Provider,
 		logsdk.WithProcessor(proc),
 		logsdk.WithResource(res),
 	)
-	global.SetLoggerProvider(provider)
+	otel.SetLoggerProvider(provider)
 	return exp, provider, nil
 }
 
@@ -149,12 +149,12 @@ func loadTLSCreds(caFile, certFile, keyFile string) (credentials.TransportCreden
 }
 
 // BuildRecord constructs a log record with standard mapping.
-func BuildRecord(ts time.Time, body string, severity olog.Severity, attrs ...olog.KeyValue) olog.Record {
+func BuildRecord(ts time.Time, body string, severity olog.Severity, attrs ...attribute.KeyValue) olog.Record {
 	var rec olog.Record
 	rec.SetTimestamp(ts)
 	rec.SetObservedTimestamp(time.Now())
 	rec.SetSeverity(severity)
-	rec.SetBody(olog.StringValue(body))
+	rec.SetBody(attribute.StringValue(body))
 	rec.AddAttributes(attrs...)
 	return rec
 }
