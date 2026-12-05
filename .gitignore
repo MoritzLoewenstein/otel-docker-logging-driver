@@ -22,3 +22,6 @@ plugin/rootfs/
 
 # Integration test data
 test/integration/data/
+
+# Amp portal state
+.amp/portals/*
