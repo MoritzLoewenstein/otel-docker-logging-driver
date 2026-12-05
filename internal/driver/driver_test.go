@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
@@ -54,7 +55,10 @@ func TestConsume_MappingAndLabels(t *testing.T) {
 		ContainerLabels:    map[string]string{"test.label": "demo"},
 	}
 
-	d := New(config.Config{}, nil)
+	d, err := New(config.Config{Delivery: config.Delivery{Mode: "memory"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go d.consume(ctx, pr, info)
@@ -70,6 +74,10 @@ func TestConsume_MappingAndLabels(t *testing.T) {
 	}
 	write("stdout", "hello", time.Now().UnixNano())
 	write("stderr", "oops", time.Now().UnixNano())
+	if err := w.WriteMsg(&logdriver.LogEntry{Source: "stdout", Line: []byte{0xff, 0}, TimeNano: time.Now().UnixNano(), Partial: true,
+		PartialLogMetadata: &logdriver.PartialLogEntryMetadata{Id: "fragment-id", Ordinal: 7, Last: false}}); err != nil {
+		t.Fatal(err)
+	}
 	_ = pw.Close()
 
 	// Wait for records to be captured.
@@ -78,7 +86,7 @@ func TestConsume_MappingAndLabels(t *testing.T) {
 		exp.mu.Lock()
 		n := len(exp.recs)
 		exp.mu.Unlock()
-		if n >= 2 {
+		if n >= 3 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -96,7 +104,7 @@ func TestConsume_MappingAndLabels(t *testing.T) {
 	if b != "hello" {
 		t.Fatalf("body0=%q", b)
 	}
-	if reccSev(recs[0]) != olog.SeverityInfo {
+	if reccSev(recs[0]) != olog.SeverityUndefined {
 		t.Fatalf("sev0=%v", reccSev(recs[0]))
 	}
 
@@ -117,9 +125,17 @@ func TestConsume_MappingAndLabels(t *testing.T) {
 		t.Fatalf("label missing: %v", attrs)
 	}
 
-	// Second record should map stderr to error severity
-	if reccSev(recs[1]) != olog.SeverityError {
+	// A stream is not a severity; interpreting stderr belongs to the Collector.
+	if reccSev(recs[1]) != olog.SeverityUndefined {
 		t.Fatalf("sev1=%v", reccSev(recs[1]))
+	}
+	if !bytes.Equal(recs[2].Body().AsByteSlice(), []byte{0xff, 0}) {
+		t.Fatalf("binary body changed: %v", recs[2].Body())
+	}
+	partial := make(map[attribute.Key]attribute.Value)
+	recs[2].WalkAttributes(func(a attribute.KeyValue) bool { partial[a.Key] = a.Value; return true })
+	if !partial["docker.partial"].AsBool() || partial["docker.partial.id"].AsString() != "fragment-id" || partial["docker.partial.ordinal"].AsInt64() != 7 || partial["docker.partial.last"].AsBool() {
+		t.Fatalf("partial metadata changed: %v", partial)
 	}
 }
 

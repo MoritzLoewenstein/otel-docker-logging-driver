@@ -11,7 +11,11 @@ permissions:
 
 jobs:
   build-test:
-    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -23,7 +27,7 @@ jobs:
       - uses: golangci/golangci-lint-action@v9.3.0
 
       - name: Go test
-        run: go test ./...
+        run: go test -race ./...
 
       - uses: extractions/setup-just@v4.0.0
 

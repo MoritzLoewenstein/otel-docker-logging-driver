@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"testing"
+	"time"
 )
 
 func TestNormalizeProtocol(t *testing.T) {
@@ -14,7 +15,7 @@ func TestNormalizeProtocol(t *testing.T) {
 		"HTTP/PROTOBUF":  "http",
 		"http-protobuf":  "http",
 		"http_proto":     "http",
-		"something-else": "",
+		"something-else": "something-else",
 	}
 	for in, want := range cases {
 		if got := normalizeProtocol(in); got != want {
@@ -24,12 +25,18 @@ func TestNormalizeProtocol(t *testing.T) {
 }
 
 func TestParseHeaders(t *testing.T) {
-	m := parseHeaders("")
+	m, err := parseHeaders("")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(m) != 0 {
 		t.Fatalf("expected empty map, got %v", m)
 	}
 
-	m = parseHeaders("a=b, c=d ,e=f=g")
+	m, err = parseHeaders("a=b, c=d ,e=f=g")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if m["a"] != "b" || m["c"] != "d" || m["e"] != "f=g" {
 		t.Fatalf("unexpected headers parse: %v", m)
 	}
@@ -53,6 +60,14 @@ func TestFromEnv(t *testing.T) {
 		"OTEL_EXPORTER_OTLP_LOGS_HEADERS",
 		"OTEL_EXPORTER_OTLP_HEADERS",
 		"OTEL_EXPORTER_OTLP_LOGS_COMPRESSION",
+		"OTEL_DOCKER_DELIVERY_MODE",
+		"OTEL_DOCKER_SPOOL_DIR",
+		"OTEL_DOCKER_METRICS_ADDR",
+		"OTEL_DOCKER_SPOOL_MAX_BYTES",
+		"OTEL_DOCKER_MAX_RECORD_BYTES",
+		"OTEL_DOCKER_CONTAINER_MAX_BYTES",
+		"OTEL_DOCKER_QUEUE_SIZE",
+		"OTEL_DOCKER_RETRY_INTERVAL",
 	} {
 		_, r := save(k)
 		restores = append(restores, r)
@@ -65,10 +80,34 @@ func TestFromEnv(t *testing.T) {
 	}()
 
 	// Defaults
-	cfg := FromEnv()
+	cfg, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if cfg.Endpoint == "" || cfg.Endpoint == "http://" {
 		t.Fatalf("unexpected default endpoint: %q", cfg.Endpoint)
 	}
+	want := Delivery{Mode: "durable", SpoolDir: "/var/lib/otel-logs", MaxSpoolBytes: 64 << 20,
+		MaxRecordBytes: 64 << 10, ContainerMaxBytes: 8 << 20, QueueSize: 8192, RetryInterval: time.Second}
+	if cfg.Delivery != want {
+		t.Fatalf("default delivery=%+v want %+v", cfg.Delivery, want)
+	}
+	t.Setenv("OTEL_DOCKER_DELIVERY_MODE", "memory")
+	memory, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.Mode, want.SpoolDir, want.MaxSpoolBytes, want.RetryInterval = "memory", "", 0, 0
+	if memory.Delivery != want {
+		t.Fatalf("memory opt-out=%+v want %+v", memory.Delivery, want)
+	}
+	for _, c := range []Config{cfg, memory} {
+		normalized, err := c.Normalize()
+		if err != nil || normalized.Delivery != c.Delivery {
+			t.Fatalf("normalization not idempotent: %+v %v", normalized.Delivery, err)
+		}
+	}
+	t.Setenv("OTEL_DOCKER_DELIVERY_MODE", "")
 
 	// Explicit LOGS_* override
 	_ = os.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "https://collector:4318")
@@ -76,15 +115,22 @@ func TestFromEnv(t *testing.T) {
 	_ = os.Setenv("OTEL_EXPORTER_OTLP_LOGS_INSECURE", "true")
 	_ = os.Setenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "k=v,x=y")
 	_ = os.Setenv("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "gzip")
-	cfg = FromEnv()
+	if _, err := FromEnv(); err == nil {
+		t.Fatal("accepted insecure=true with HTTPS")
+	}
+	_ = os.Setenv("OTEL_EXPORTER_OTLP_LOGS_INSECURE", "false")
+	cfg, err = FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if cfg.Endpoint != "https://collector:4318" {
 		t.Fatalf("endpoint=%q", cfg.Endpoint)
 	}
 	if cfg.Protocol != "http" {
 		t.Fatalf("protocol=%q", cfg.Protocol)
 	}
-	if !cfg.Insecure {
-		t.Fatalf("insecure expected true")
+	if cfg.Insecure {
+		t.Fatalf("insecure expected false")
 	}
 	if len(cfg.Headers) != 2 || cfg.Headers["k"] != "v" || cfg.Headers["x"] != "y" {
 		t.Fatalf("headers=%v", cfg.Headers)
@@ -102,8 +148,11 @@ func TestFromEnv(t *testing.T) {
 	_ = os.Setenv("OTEL_EXPORTER_OTLP_INSECURE", "TRUE")
 	_ = os.Unsetenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS")
 	_ = os.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "a=b")
-	cfg = FromEnv()
-	if cfg.Endpoint != "collector:4317" {
+	cfg, err = FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Endpoint != "http://collector:4317" {
 		t.Fatalf("endpoint=%q", cfg.Endpoint)
 	}
 	if cfg.Protocol != "grpc" {
@@ -114,5 +163,72 @@ func TestFromEnv(t *testing.T) {
 	}
 	if cfg.Headers["a"] != "b" {
 		t.Fatalf("headers=%v", cfg.Headers)
+	}
+}
+
+func TestDeliveryEnvironment(t *testing.T) {
+	for name, value := range map[string]string{
+		"OTEL_DOCKER_SPOOL_DIR": "/var/lib/otel-logs", "OTEL_DOCKER_METRICS_ADDR": "127.0.0.1:9090",
+		"OTEL_DOCKER_SPOOL_MAX_BYTES": "12345", "OTEL_DOCKER_QUEUE_SIZE": "17", "OTEL_DOCKER_RETRY_INTERVAL": "250ms",
+		"OTEL_DOCKER_MAX_RECORD_BYTES": "4096", "OTEL_DOCKER_CONTAINER_MAX_BYTES": "8192",
+	} {
+		t.Setenv(name, value)
+	}
+	cfg, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Delivery{Mode: "durable", SpoolDir: "/var/lib/otel-logs", MetricsAddr: "127.0.0.1:9090", MaxSpoolBytes: 12345,
+		MaxRecordBytes: 4096, ContainerMaxBytes: 8192, QueueSize: 17, RetryInterval: 250 * time.Millisecond}
+	if cfg.Delivery != want {
+		t.Fatalf("delivery=%+v want %+v", cfg.Delivery, want)
+	}
+	for _, name := range []string{"OTEL_DOCKER_SPOOL_MAX_BYTES", "OTEL_DOCKER_MAX_RECORD_BYTES", "OTEL_DOCKER_CONTAINER_MAX_BYTES", "OTEL_DOCKER_QUEUE_SIZE", "OTEL_DOCKER_RETRY_INTERVAL"} {
+		for _, value := range []string{"0", "-1", "invalid", "999999999999999999999999999999999"} {
+			t.Run(name+"="+value, func(t *testing.T) {
+				t.Setenv(name, value)
+				if _, err := FromEnv(); err == nil {
+					t.Fatal("accepted invalid delivery option")
+				}
+			})
+		}
+	}
+}
+
+func TestTransportValidation(t *testing.T) {
+	for _, cfg := range []Config{
+		{Delivery: Delivery{Mode: "typo"}}, {Delivery: Delivery{SpoolDir: "relative"}},
+		{Delivery: Delivery{Mode: "memory", SpoolDir: "/var/lib/otel-logs"}},
+		{Delivery: Delivery{Mode: "memory", MaxSpoolBytes: 1024}},
+		{Delivery: Delivery{Mode: "memory", RetryInterval: time.Second}},
+		{Protocol: "typo"}, {Compression: "zip"}, {Endpoint: "collector"},
+		{Endpoint: "ftp://collector:4317"}, {Endpoint: "https://user:secret@collector"},
+		{Endpoint: "https://collector:0"}, {Endpoint: "https://collector:65536"},
+		{Endpoint: "https://collector/?secret=value"}, {Endpoint: "https://collector/#fragment"},
+		{Endpoint: "https://collector/path"}, {Endpoint: "https://collector", Insecure: true},
+		{ClientCertificate: "client.pem"}, {ClientKey: "key.pem"},
+		{Endpoint: "http://collector", CACertificate: "ca.pem"},
+		{Headers: map[string]string{"Authorization": "secret\r\ninjected: value"}},
+	} {
+		if _, err := cfg.Normalize(); err == nil {
+			t.Fatalf("accepted invalid configuration: %+v", cfg)
+		}
+	}
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "collector:4317")
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_INSECURE", "true")
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_INSECURE", "false")
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "Authorization=Bearer%20test%2Ctoken")
+	cfg, err := FromEnv()
+	if err != nil || cfg.Endpoint != "https://collector:4317" || cfg.Headers["Authorization"] != "Bearer test,token" {
+		t.Fatalf("logs overrides/encoded headers: %+v %v", cfg, err)
+	}
+	for name, value := range map[string]string{"OTEL_EXPORTER_OTLP_LOGS_INSECURE": "typo", "OTEL_EXPORTER_OTLP_LOGS_HEADERS": "malformed"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, value)
+			if _, err := FromEnv(); err == nil {
+				t.Fatal("accepted malformed environment setting")
+			}
+		})
 	}
 }
