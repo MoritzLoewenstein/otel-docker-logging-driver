@@ -23,6 +23,7 @@ import (
 	"github.com/docker/docker/daemon/logger"
 	"github.com/docker/go-plugins-helpers/sdk"
 	protoio "github.com/gogo/protobuf/io"
+	"golang.org/x/sys/unix"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -307,29 +308,44 @@ func containerAttributes(info logger.Info) ([]attribute.KeyValue, error) {
 
 func (d *Driver) consume(ctx context.Context, r io.ReadCloser, info logger.Info) {
 	defer func() { _ = r.Close() }()
-	dec := protoio.NewUint32DelimitedReader(bufio.NewReaderSize(r, 64<<10), binary.BigEndian, 1e6)
-	var entry logdriver.LogEntry
 	attrs, err := containerAttributes(info)
 	if err != nil {
 		return // StartLogging validates options before attaching the FIFO.
 	}
+	var raw *otelx.DockerSource
+	if d.provider != nil {
+		raw, err = d.provider.NewDockerSource(attrs)
+		if err != nil {
+			otel.Handle(err)
+			return
+		}
+	}
+	// Let Docker fill the pipe during fsync. Hosts with tighter pipe quotas
+	// can keep the default capacity without affecting framing or durability.
+	size := 64 << 10
+	if in, ok := r.(*dockerInput); ok && raw != nil {
+		if n, err := unix.FcntlInt(in.stream.Fd(), unix.F_SETPIPE_SZ, 512<<10); err == nil {
+			size = n
+		}
+	}
+	buf := bufio.NewReaderSize(r, size)
+	dec := protoio.NewUint32DelimitedReader(buf, binary.BigEndian, 1e6)
+	var entry logdriver.LogEntry
 	for {
-		if err := dec.ReadMsg(&entry); err != nil {
+		if raw != nil {
+			err = raw.ReadAndPersist(buf)
+		} else {
+			err = dec.ReadMsg(&entry)
+		}
+		if err != nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrDeadlineExceeded) && ctx.Err() == nil {
 				fmt.Fprintf(os.Stderr, "log input terminated: container=%s error=%v\n", info.ContainerID, err)
 			}
 			return // Framing errors are terminal; retrying cannot resynchronize.
 		}
-		rec := otelx.BuildRecord(time.Unix(0, entry.TimeNano), string(entry.Line), olog.SeverityUndefined, attrs[:3]...)
-		rec.AddAttributes(attribute.String("docker.stream", entry.Source))
-		if entry.Partial || entry.PartialLogMetadata != nil {
-			rec.AddAttributes(attribute.Bool("docker.partial", entry.Partial))
-			if m := entry.PartialLogMetadata; m != nil {
-				rec.AddAttributes(attribute.String("docker.partial.id", m.Id), attribute.Int("docker.partial.ordinal", int(m.Ordinal)), attribute.Bool("docker.partial.last", m.Last))
-			}
+		if raw == nil {
+			d.logger.Emit(ctx, otelx.DockerRecord(&entry, attrs))
+			entry.Reset()
 		}
-		rec.AddAttributes(attrs[3:]...)
-		d.logger.Emit(ctx, rec)
-		entry.Reset()
 	}
 }

@@ -45,6 +45,11 @@
       "settable": ["value"]
     },
     {
+      "name": "OTEL_DOCKER_OTLP_MAX_REQUEST_BYTES",
+      "value": "",
+      "settable": ["value"]
+    },
+    {
       "name": "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE",
       "value": "",
       "settable": ["value"]
@@ -85,7 +90,7 @@
       "settable": ["value"]
     },
     {
-      "name": "OTEL_DOCKER_QUEUE_SIZE",
+      "name": "OTEL_DOCKER_QUEUE_MAX_BYTES",
       "value": "",
       "settable": ["value"]
     },

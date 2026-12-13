@@ -4,23 +4,69 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 
-	logsdk "go.opentelemetry.io/otel/sdk/log"
+	"github.com/docker/docker/api/types/plugins/logdriver"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // RecordReader provides an atomic queued snapshot/live handoff, not history.
 // Snapshot records are read-only and remain valid after export acknowledgement.
 // A slow live consumer is disconnected rather than blocking log shipping.
 type RecordReader struct {
-	Snapshot []logsdk.Record
+	Snapshot []logdriver.LogEntry
 	p        *deliveryProcessor
 	id       string
 	follow   bool
 	records  []queuedRecord
+	head     int
 	bytes    int64
 	wake     chan struct{}
 	closed   bool
 	err      error
+}
+
+// Docker frames already contain the stream, timestamp and partial metadata.
+// Only SDK-originated records need the reverse attribute mapping.
+func (item queuedRecord) dockerEntry() (logdriver.LogEntry, error) {
+	if item.raw != nil {
+		data := item.data[rawHeader:]
+		if entry, ok := plainDockerEntry(data); ok {
+			return entry, nil
+		}
+		var entry logdriver.LogEntry
+		err := entry.Unmarshal(data)
+		return entry, err
+	}
+	r := item.record
+	entry := logdriver.LogEntry{TimeNano: r.Timestamp().UnixNano()}
+	if body := r.Body(); body.Type() == attribute.BYTESLICE {
+		entry.Line = body.AsByteSlice()
+	} else {
+		entry.Line = []byte(body.AsString())
+	}
+	r.WalkAttributes(func(a attribute.KeyValue) bool {
+		switch a.Key {
+		case "docker.stream":
+			entry.Source = a.Value.AsString()
+		case "docker.partial":
+			entry.Partial = a.Value.AsBool()
+		case "docker.partial.id", "docker.partial.ordinal", "docker.partial.last":
+			if entry.PartialLogMetadata == nil {
+				entry.PartialLogMetadata = &logdriver.PartialLogEntryMetadata{}
+			}
+			switch a.Key {
+			case "docker.partial.id":
+				entry.PartialLogMetadata.Id = a.Value.AsString()
+			case "docker.partial.ordinal":
+				entry.PartialLogMetadata.Ordinal = int32(a.Value.AsInt64())
+			case "docker.partial.last":
+				entry.PartialLogMetadata.Last = a.Value.AsBool()
+			}
+		}
+		return true
+	})
+	return entry, nil
 }
 
 func (p *Provider) Subscribe(containerID string, follow bool) (*RecordReader, error) {
@@ -36,38 +82,49 @@ func (p *Provider) Subscribe(containerID string, follow bool) (*RecordReader, er
 	r := &RecordReader{p: d, id: containerID, follow: follow, wake: make(chan struct{}, 1)}
 	for _, item := range d.queue {
 		if item.containerID == containerID {
-			r.Snapshot = append(r.Snapshot, item.record.Clone())
+			record, err := item.dockerEntry()
+			if err != nil {
+				return nil, err
+			}
+			r.Snapshot = append(r.Snapshot, record)
 		}
 	}
 	d.readers[r] = struct{}{}
 	return r, nil
 }
 
-func (r *RecordReader) Next(ctx context.Context) (logsdk.Record, error) {
+// Next reports whether another record is ready so callers can flush before blocking.
+func (r *RecordReader) Next(ctx context.Context) (logdriver.LogEntry, bool, error) {
 	for {
 		if err := ctx.Err(); err != nil {
-			return logsdk.Record{}, err
+			return logdriver.LogEntry{}, false, err
 		}
 		r.p.mu.Lock()
 		if len(r.records) > 0 {
-			item := r.records[0]
+			item := r.records[r.head]
 			r.bytes -= item.bytes
-			r.records[0] = queuedRecord{}
-			r.records = r.records[1:]
+			r.records[r.head] = queuedRecord{}
+			r.head++
+			more := r.head < len(r.records)
+			if !more {
+				r.records = r.records[:0]
+				r.head = 0
+			}
 			r.p.mu.Unlock()
-			return item.record, nil
+			record, err := item.dockerEntry()
+			return record, more, err
 		}
 		closed, err := r.closed || !r.follow, r.err
 		r.p.mu.Unlock()
 		if closed {
 			if err != nil {
-				return logsdk.Record{}, err
+				return logdriver.LogEntry{}, false, err
 			}
-			return logsdk.Record{}, io.EOF
+			return logdriver.LogEntry{}, false, io.EOF
 		}
 		select {
 		case <-ctx.Done():
-			return logsdk.Record{}, ctx.Err()
+			return logdriver.LogEntry{}, false, ctx.Err()
 		case <-r.wake:
 		}
 	}
@@ -97,28 +154,44 @@ func (r *RecordReader) close(err error) {
 	}
 }
 
-func (p *deliveryProcessor) publish(r *logsdk.Record, containerID string, size int64) {
+func (p *deliveryProcessor) publish(item queuedRecord) {
 	for reader := range p.readers {
-		if !reader.follow || reader.id != containerID {
+		if !reader.follow || reader.id != item.containerID {
 			continue
 		}
-		if size == 0 {
-			data, err := encodeRecord(r)
+		if item.bytes == 0 {
+			data, err := encodeRecord(item.record)
 			if err != nil {
 				reader.close(fmt.Errorf("encode live record: %w", err))
 				continue
 			}
-			size = int64(len(data))
+			item.bytes = int64(len(data))
 		}
-		if len(reader.records) >= 128 || size > (1<<20)-reader.bytes {
-			reader.close(fmt.Errorf("live log reader exceeded 128 records or 1 MiB; reconnect"))
+		// Immutable Docker frames are shared with the queue. Allow a burst
+		// larger than a single FIFO commit without cloning full SDK records.
+		limit, budget := 128, int64(1<<20)
+		if item.raw != nil {
+			limit, budget = 32768, 16<<20
+		}
+		if len(reader.records)-reader.head >= limit || item.bytes > budget-reader.bytes {
+			reader.close(fmt.Errorf("live log reader exceeded %d records or %d bytes; reconnect", limit, budget))
 			continue
 		}
-		reader.records = append(reader.records, queuedRecord{record: r.Clone(), bytes: size})
-		reader.bytes += size
-		select {
-		case reader.wake <- struct{}{}:
-		default:
+		if item.record != nil {
+			clone := item.record.Clone()
+			item.record = &clone
+		}
+		if len(reader.records) == cap(reader.records) && reader.head > len(reader.records)/2 {
+			reader.records = slices.Delete(reader.records, 0, reader.head)
+			reader.head = 0
+		}
+		reader.records = append(reader.records, item)
+		reader.bytes += item.bytes
+		if len(reader.records) == 1 {
+			select {
+			case reader.wake <- struct{}{}:
+			default:
+			}
 		}
 	}
 }

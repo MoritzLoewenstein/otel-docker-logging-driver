@@ -133,7 +133,7 @@ func TestQueueAndLiveReadLogs(t *testing.T) {
 	follow := read(logger.ReadConfig{Tail: -1, Follow: true})
 	defer func() { _ = follow.Close() }()
 	decoder = protoio.NewUint32DelimitedReader(follow, binary.BigEndian, 1e6)
-	for _, want := range [][]byte{[]byte("first\n"), []byte("second\n"), {0xff, 0, '\n'}} {
+	for _, want := range [][]byte{[]byte("first\n"), []byte("second\n"), []byte("\ufffd\x00\n")} {
 		if err := decoder.ReadMsg(&entry); err != nil || !bytes.Equal(entry.Line, want) {
 			t.Fatalf("snapshot body=%q want=%q err=%v", entry.Line, want, err)
 		}
@@ -147,8 +147,13 @@ func TestQueueAndLiveReadLogs(t *testing.T) {
 		t.Fatalf("acknowledged records must not remain as history: %x %v", data, err)
 	}
 	_ = empty.Close()
-	emit([]byte("live"), 400)
-	if err := decoder.ReadMsg(&entry); err != nil || string(entry.Line) != "live\n" {
+	large := bytes.Repeat([]byte("x"), 64<<10)
+	emit(large, 350)
+	emit([]byte("live\xff\x80\x00雪"), 400)
+	if err := decoder.ReadMsg(&entry); err != nil || !bytes.Equal(entry.Line, append(large, '\n')) {
+		t.Fatalf("oversized live frame: length=%d err=%v", len(entry.Line), err)
+	}
+	if err := decoder.ReadMsg(&entry); err != nil || string(entry.Line) != "live\ufffd\ufffd\x00雪\n" {
 		t.Fatalf("live=%v err=%v", entry, err)
 	}
 	// Docker still holds its writer open until StopLogging returns.

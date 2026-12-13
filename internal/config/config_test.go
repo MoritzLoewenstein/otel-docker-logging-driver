@@ -60,13 +60,14 @@ func TestFromEnv(t *testing.T) {
 		"OTEL_EXPORTER_OTLP_LOGS_HEADERS",
 		"OTEL_EXPORTER_OTLP_HEADERS",
 		"OTEL_EXPORTER_OTLP_LOGS_COMPRESSION",
+		"OTEL_DOCKER_OTLP_MAX_REQUEST_BYTES",
 		"OTEL_DOCKER_DELIVERY_MODE",
 		"OTEL_DOCKER_SPOOL_DIR",
 		"OTEL_DOCKER_METRICS_ADDR",
 		"OTEL_DOCKER_SPOOL_MAX_BYTES",
 		"OTEL_DOCKER_MAX_RECORD_BYTES",
 		"OTEL_DOCKER_CONTAINER_MAX_BYTES",
-		"OTEL_DOCKER_QUEUE_SIZE",
+		"OTEL_DOCKER_QUEUE_MAX_BYTES",
 		"OTEL_DOCKER_RETRY_INTERVAL",
 	} {
 		_, r := save(k)
@@ -87,8 +88,11 @@ func TestFromEnv(t *testing.T) {
 	if cfg.Endpoint == "" || cfg.Endpoint == "http://" {
 		t.Fatalf("unexpected default endpoint: %q", cfg.Endpoint)
 	}
+	if cfg.MaxRequestBytes != 4<<20 {
+		t.Fatalf("default request limit=%d, want 4 MiB", cfg.MaxRequestBytes)
+	}
 	want := Delivery{Mode: "durable", SpoolDir: "/var/lib/otel-logs", MaxSpoolBytes: 64 << 20,
-		MaxRecordBytes: 64 << 10, ContainerMaxBytes: 8 << 20, QueueSize: 8192, RetryInterval: time.Second}
+		MaxRecordBytes: 64 << 10, ContainerMaxBytes: 8 << 20, RetryInterval: time.Second}
 	if cfg.Delivery != want {
 		t.Fatalf("default delivery=%+v want %+v", cfg.Delivery, want)
 	}
@@ -98,6 +102,7 @@ func TestFromEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	want.Mode, want.SpoolDir, want.MaxSpoolBytes, want.RetryInterval = "memory", "", 0, 0
+	want.MaxQueueBytes = 64 << 20
 	if memory.Delivery != want {
 		t.Fatalf("memory opt-out=%+v want %+v", memory.Delivery, want)
 	}
@@ -167,10 +172,19 @@ func TestFromEnv(t *testing.T) {
 }
 
 func TestDeliveryEnvironment(t *testing.T) {
+	t.Run("memory", func(t *testing.T) {
+		t.Setenv("OTEL_DOCKER_DELIVERY_MODE", "memory")
+		t.Setenv("OTEL_DOCKER_QUEUE_MAX_BYTES", "12345")
+		cfg, err := FromEnv()
+		if err != nil || cfg.Delivery.MaxQueueBytes != 12345 {
+			t.Fatalf("memory queue limit=%d, err=%v", cfg.Delivery.MaxQueueBytes, err)
+		}
+	})
 	for name, value := range map[string]string{
 		"OTEL_DOCKER_SPOOL_DIR": "/var/lib/otel-logs", "OTEL_DOCKER_METRICS_ADDR": "127.0.0.1:9090",
-		"OTEL_DOCKER_SPOOL_MAX_BYTES": "12345", "OTEL_DOCKER_QUEUE_SIZE": "17", "OTEL_DOCKER_RETRY_INTERVAL": "250ms",
+		"OTEL_DOCKER_SPOOL_MAX_BYTES": "12345", "OTEL_DOCKER_RETRY_INTERVAL": "250ms",
 		"OTEL_DOCKER_MAX_RECORD_BYTES": "4096", "OTEL_DOCKER_CONTAINER_MAX_BYTES": "8192",
+		"OTEL_DOCKER_OTLP_MAX_REQUEST_BYTES": "10485760",
 	} {
 		t.Setenv(name, value)
 	}
@@ -179,11 +193,14 @@ func TestDeliveryEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Delivery{Mode: "durable", SpoolDir: "/var/lib/otel-logs", MetricsAddr: "127.0.0.1:9090", MaxSpoolBytes: 12345,
-		MaxRecordBytes: 4096, ContainerMaxBytes: 8192, QueueSize: 17, RetryInterval: 250 * time.Millisecond}
+		MaxRecordBytes: 4096, ContainerMaxBytes: 8192, RetryInterval: 250 * time.Millisecond}
 	if cfg.Delivery != want {
 		t.Fatalf("delivery=%+v want %+v", cfg.Delivery, want)
 	}
-	for _, name := range []string{"OTEL_DOCKER_SPOOL_MAX_BYTES", "OTEL_DOCKER_MAX_RECORD_BYTES", "OTEL_DOCKER_CONTAINER_MAX_BYTES", "OTEL_DOCKER_QUEUE_SIZE", "OTEL_DOCKER_RETRY_INTERVAL"} {
+	if cfg.MaxRequestBytes != 10<<20 {
+		t.Fatalf("request limit=%d, want 10 MiB", cfg.MaxRequestBytes)
+	}
+	for _, name := range []string{"OTEL_DOCKER_SPOOL_MAX_BYTES", "OTEL_DOCKER_MAX_RECORD_BYTES", "OTEL_DOCKER_CONTAINER_MAX_BYTES", "OTEL_DOCKER_QUEUE_MAX_BYTES", "OTEL_DOCKER_RETRY_INTERVAL", "OTEL_DOCKER_OTLP_MAX_REQUEST_BYTES"} {
 		for _, value := range []string{"0", "-1", "invalid", "999999999999999999999999999999999"} {
 			t.Run(name+"="+value, func(t *testing.T) {
 				t.Setenv(name, value)
@@ -200,6 +217,7 @@ func TestTransportValidation(t *testing.T) {
 		{Delivery: Delivery{Mode: "typo"}}, {Delivery: Delivery{SpoolDir: "relative"}},
 		{Delivery: Delivery{Mode: "memory", SpoolDir: "/var/lib/otel-logs"}},
 		{Delivery: Delivery{Mode: "memory", MaxSpoolBytes: 1024}},
+		{Delivery: Delivery{Mode: "durable", MaxQueueBytes: 1024}},
 		{Delivery: Delivery{Mode: "memory", RetryInterval: time.Second}},
 		{Protocol: "typo"}, {Compression: "zip"}, {Endpoint: "collector"},
 		{Endpoint: "ftp://collector:4317"}, {Endpoint: "https://user:secret@collector"},

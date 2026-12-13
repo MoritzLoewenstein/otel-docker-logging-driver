@@ -24,6 +24,7 @@ type Config struct {
 	Headers map[string]string
 	// Compression: "gzip" or ""
 	Compression                                 string
+	MaxRequestBytes                             int // Serialized OTLP protobuf before compression.
 	CACertificate, ClientCertificate, ClientKey string
 	Delivery                                    Delivery
 }
@@ -33,9 +34,9 @@ type Delivery struct {
 	Mode              string
 	SpoolDir          string
 	MaxSpoolBytes     int64
+	MaxQueueBytes     int64
 	MaxRecordBytes    int64
 	ContainerMaxBytes int64
-	QueueSize         int
 	RetryInterval     time.Duration
 	MetricsAddr       string
 }
@@ -56,6 +57,13 @@ func FromEnv() (Config, error) {
 			return Config{}, fmt.Errorf("OTLP insecure setting must be a boolean")
 		}
 	}
+	if value := os.Getenv("OTEL_DOCKER_OTLP_MAX_REQUEST_BYTES"); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n <= 0 {
+			return Config{}, fmt.Errorf("OTEL_DOCKER_OTLP_MAX_REQUEST_BYTES must be a positive integer")
+		}
+		c.MaxRequestBytes = n
+	}
 	var err error
 	c.Headers, err = parseHeaders(getenvDefault("OTEL_EXPORTER_OTLP_LOGS_HEADERS", os.Getenv("OTEL_EXPORTER_OTLP_HEADERS")))
 	if err != nil {
@@ -66,6 +74,7 @@ func FromEnv() (Config, error) {
 	c.Delivery.MetricsAddr = os.Getenv("OTEL_DOCKER_METRICS_ADDR")
 	for name, dst := range map[string]*int64{
 		"OTEL_DOCKER_SPOOL_MAX_BYTES":     &c.Delivery.MaxSpoolBytes,
+		"OTEL_DOCKER_QUEUE_MAX_BYTES":     &c.Delivery.MaxQueueBytes,
 		"OTEL_DOCKER_MAX_RECORD_BYTES":    &c.Delivery.MaxRecordBytes,
 		"OTEL_DOCKER_CONTAINER_MAX_BYTES": &c.Delivery.ContainerMaxBytes,
 	} {
@@ -76,13 +85,6 @@ func FromEnv() (Config, error) {
 			}
 			*dst = n
 		}
-	}
-	if value := os.Getenv("OTEL_DOCKER_QUEUE_SIZE"); value != "" {
-		n, err := strconv.Atoi(value)
-		if err != nil || n <= 0 {
-			return Config{}, fmt.Errorf("OTEL_DOCKER_QUEUE_SIZE must be a positive integer")
-		}
-		c.Delivery.QueueSize = n
 	}
 	if value := os.Getenv("OTEL_DOCKER_RETRY_INTERVAL"); value != "" {
 		d, err := time.ParseDuration(value)
@@ -107,6 +109,12 @@ func (c Config) Normalize() (Config, error) {
 	c.Compression = strings.ToLower(c.Compression)
 	if c.Compression != "" && c.Compression != "none" && c.Compression != "gzip" {
 		return Config{}, fmt.Errorf("OTLP compression must be none or gzip")
+	}
+	if c.MaxRequestBytes < 0 {
+		return Config{}, fmt.Errorf("OTLP request byte limit must be positive")
+	}
+	if c.MaxRequestBytes == 0 {
+		c.MaxRequestBytes = 4 << 20
 	}
 	if c.Endpoint == "" {
 		c.Endpoint = "http://localhost:4317"
@@ -157,6 +165,9 @@ func (c Config) Normalize() (Config, error) {
 	}
 	switch d.Mode {
 	case "durable":
+		if d.MaxQueueBytes != 0 {
+			return Config{}, fmt.Errorf("OTEL_DOCKER_QUEUE_MAX_BYTES is for memory delivery; use OTEL_DOCKER_SPOOL_MAX_BYTES in durable mode")
+		}
 		if d.SpoolDir == "" {
 			d.SpoolDir = "/var/lib/otel-logs"
 		}
@@ -173,11 +184,11 @@ func (c Config) Normalize() (Config, error) {
 		if d.SpoolDir != "" || d.MaxSpoolBytes != 0 || d.RetryInterval != 0 {
 			return Config{}, fmt.Errorf("memory delivery conflicts with spool directory, spool byte limit or retry interval; clear them explicitly")
 		}
+		if d.MaxQueueBytes == 0 {
+			d.MaxQueueBytes = 64 << 20
+		}
 	default:
 		return Config{}, fmt.Errorf("OTEL_DOCKER_DELIVERY_MODE must be durable or memory")
-	}
-	if d.QueueSize == 0 {
-		d.QueueSize = 8192
 	}
 	if d.MaxRecordBytes == 0 {
 		d.MaxRecordBytes = 64 << 10
@@ -185,7 +196,7 @@ func (c Config) Normalize() (Config, error) {
 	if d.ContainerMaxBytes == 0 {
 		d.ContainerMaxBytes = 8 << 20
 	}
-	if d.QueueSize < 0 || d.MaxSpoolBytes < 0 || d.MaxRecordBytes < 0 || d.ContainerMaxBytes < 0 || d.RetryInterval < 0 {
+	if d.MaxQueueBytes < 0 || d.MaxSpoolBytes < 0 || d.MaxRecordBytes < 0 || d.ContainerMaxBytes < 0 || d.RetryInterval < 0 {
 		return Config{}, fmt.Errorf("delivery limits and retry interval must be positive")
 	}
 	return c, nil

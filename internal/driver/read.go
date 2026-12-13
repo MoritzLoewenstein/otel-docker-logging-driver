@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -8,11 +9,9 @@ import (
 	"io"
 	"net/http"
 	"time"
+	"unicode/utf8"
 
 	"github.com/docker/docker/api/types/plugins/logdriver"
-	protoio "github.com/gogo/protobuf/io"
-	"go.opentelemetry.io/otel/attribute"
-	logsdk "go.opentelemetry.io/otel/sdk/log"
 )
 
 // readLogs exposes accepted, unacknowledged records followed by incoming logs.
@@ -50,55 +49,56 @@ func (d *Driver) readLogs(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	controller := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "application/octet-stream")
-	encoder := protoio.NewUint32DelimitedWriter(w, binary.BigEndian)
-	write := func(record logsdk.Record) error {
-		ts := record.Timestamp()
-		if (!req.Config.Since.IsZero() && ts.Before(req.Config.Since)) || (!req.Config.Until.IsZero() && ts.After(req.Config.Until)) {
+	// Encode directly into the next socket write. Only set a deadline when
+	// writing, not for each record accumulated in memory.
+	const chunkSize = 64 << 10
+	out := make([]byte, 0, chunkSize)
+	flush := func() error {
+		if len(out) == 0 {
 			return nil
 		}
-		entry := &logdriver.LogEntry{TimeNano: ts.UnixNano()}
-		if record.Body().Type() == attribute.BYTESLICE {
-			entry.Line = record.Body().AsByteSlice()
-		} else {
-			entry.Line = []byte(record.Body().AsString())
+		_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_, err := w.Write(out)
+		out = out[:0]
+		return err
+	}
+	eligible := func(entry logdriver.LogEntry) bool {
+		ts := time.Unix(0, entry.TimeNano)
+		return (req.Config.Since.IsZero() || !ts.Before(req.Config.Since)) && (req.Config.Until.IsZero() || !ts.After(req.Config.Until))
+	}
+	var line []byte
+	write := func(entry logdriver.LogEntry) error {
+		if !utf8.Valid(entry.Line) {
+			// json-file replaces each invalid UTF-8 byte on readback. Keep
+			// the original bytes in the stored record and in OTLP exports.
+			entry.Line = []byte(string(bytes.Runes(entry.Line)))
 		}
-		record.WalkAttributes(func(a attribute.KeyValue) bool {
-			switch a.Key {
-			case "docker.stream":
-				entry.Source = a.Value.AsString()
-			case "docker.partial":
-				entry.Partial = a.Value.AsBool()
-			case "docker.partial.id", "docker.partial.ordinal", "docker.partial.last":
-				if entry.PartialLogMetadata == nil {
-					entry.PartialLogMetadata = &logdriver.PartialLogEntryMetadata{}
-				}
-				switch a.Key {
-				case "docker.partial.id":
-					entry.PartialLogMetadata.Id = a.Value.AsString()
-				case "docker.partial.ordinal":
-					entry.PartialLogMetadata.Ordinal = int32(a.Value.AsInt64())
-				case "docker.partial.last":
-					entry.PartialLogMetadata.Last = a.Value.AsBool()
-				}
-			}
-			return true
-		})
 		// Docker strips line delimiters before Log(), but ReadLogs consumers
 		// expect them restored. Do not insert separators inside partial lines.
 		if !entry.Partial || (entry.PartialLogMetadata != nil && entry.PartialLogMetadata.Last) {
-			entry.Line = append(append([]byte(nil), entry.Line...), '\n')
+			line = append(append(line[:0], entry.Line...), '\n')
+			entry.Line = line
 		}
-		_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		if err := encoder.WriteMsg(entry); err != nil {
-			return err
+		n := entry.Size()
+		if len(out)+4+n > chunkSize {
+			if err := flush(); err != nil {
+				return err
+			}
+			if n+4 > cap(out) {
+				out = make([]byte, 0, n+4)
+			}
 		}
-		return controller.Flush()
+		out = binary.BigEndian.AppendUint32(out, uint32(n))
+		start := len(out)
+		out = out[:start+n]
+		_, err := entry.MarshalToSizedBuffer(out[start:])
+		return err
 	}
 	// Apply tail after the time filter; a future-dated record must not hide
 	// eligible older records. Preserve FIFO order rather than sorting clocks.
 	snapshot := reader.Snapshot[:0]
 	for _, record := range reader.Snapshot {
-		if (req.Config.Since.IsZero() || !record.Timestamp().Before(req.Config.Since)) && (req.Config.Until.IsZero() || !record.Timestamp().After(req.Config.Until)) {
+		if eligible(record) {
 			snapshot = append(snapshot, record)
 		}
 	}
@@ -111,6 +111,9 @@ func (d *Driver) readLogs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	reader.Snapshot = nil
+	if flush() != nil {
+		panic(http.ErrAbortHandler)
+	}
 	if !req.Config.Follow || stopped == nil {
 		return
 	}
@@ -127,7 +130,7 @@ func (d *Driver) readLogs(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	for {
-		record, err := reader.Next(ctx)
+		record, more, err := reader.Next(ctx)
 		if err != nil {
 			if !errors.Is(err, io.EOF) && ctx.Err() == nil {
 				fmt.Printf("log reader terminated: container=%s error=%v\n", req.Info.ContainerID, err)
@@ -135,7 +138,10 @@ func (d *Driver) readLogs(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		if err := write(record); err != nil {
+		if eligible(record) && write(record) != nil {
+			panic(http.ErrAbortHandler)
+		}
+		if !more && (flush() != nil || controller.Flush() != nil) {
 			panic(http.ErrAbortHandler)
 		}
 	}
